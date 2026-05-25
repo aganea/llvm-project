@@ -93,6 +93,48 @@ static uint32_t getDeclAlignIfRequired(const Decl *D, const ASTContext &Ctx) {
   return D->hasAttr<AlignedAttr>() ? D->getMaxAlignment() : 0;
 }
 
+/// Prints \p RD the way MSVC spells it in CodeView dynamic initializer names.
+/// Unlike TypePrinter, which skips function scopes, a local class used as a
+/// template argument is qualified with its enclosing method, as in
+/// `` `Class::method'::`n'::Tag ``.
+static void printCodeViewRecordName(raw_ostream &OS, const CXXRecordDecl *RD,
+                                    const PrintingPolicy &PP,
+                                    ASTContext &AST) {
+  const auto *CTSD = dyn_cast<ClassTemplateSpecializationDecl>(RD);
+  if (!CTSD) {
+    RD->printQualifiedName(OS, PP);
+    return;
+  }
+
+  CTSD->printNestedNameSpecifier(OS, PP);
+  OS << CTSD->getIdentifier()->getName();
+  OS << '<';
+  const TemplateArgumentList &TAL = CTSD->getTemplateArgs();
+  for (unsigned I = 0, N = TAL.size(); I != N; ++I) {
+    if (I)
+      OS << (PP.MSVCFormatting ? "," : ", ");
+    const TemplateArgument &TA = TAL[I];
+    if (TA.getKind() == TemplateArgument::Type) {
+      if (const CXXRecordDecl *TRD = TA.getAsType()->getAsCXXRecordDecl();
+          TRD && TRD->getIdentifier()) {
+        if (const auto *MD =
+                dyn_cast<CXXMethodDecl>(TRD->getLexicalDeclContext())) {
+          if (const CXXRecordDecl *ParentRD = MD->getParent()) {
+            OS << '`';
+            ParentRD->printQualifiedName(OS, PP);
+            OS << "::" << MD->getNameAsString() << "'::`";
+            OS << AST.getManglingNumber(TRD);
+            OS << "'::" << TRD->getNameAsString();
+            continue;
+          }
+        }
+      }
+    }
+    TA.print(PP, OS, /*IncludeType=*/true);
+  }
+  OS << '>';
+}
+
 /// Returns true if \ref VD is a a holding variable (aka a
 /// VarDecl retrieved using \ref BindingDecl::getHoldingVar).
 static bool IsDecomposedVarDecl(VarDecl const *VD) {
@@ -3057,25 +3099,34 @@ StringRef CGDebugInfo::getDynamicInitializerName(const VarDecl *VD,
       StubKind == DynamicInitKind::GlobalArrayDestructor)
     return InitFn->getName();
 
-  // Print the normal qualified name for the variable, then break off the last
-  // NNS, and add the appropriate other text. Clang always prints the global
-  // variable name without template arguments, so we can use rsplit("::") and
-  // then recombine the pieces.
+  PrintingPolicy PP = getPrintingPolicy();
+  PP.PrintAsCanonical = false;
+  ASTContext &AST = CGM.getContext();
+  const auto *RD = dyn_cast<CXXRecordDecl>(VD->getDeclContext());
+  const auto *VTSD = dyn_cast<VarTemplateSpecializationDecl>(VD);
+
+  // Match MSVC: static data members are fully qualified inside the quotes,
+  // other variables get their scope in front, e.g. ns::`dynamic initializer
+  // for 'var'. Static data member variable templates get both.
   SmallString<128> QualifiedGV;
   StringRef Quals;
   StringRef GVName;
-  {
-    llvm::raw_svector_ostream OS(QualifiedGV);
-    VD->printQualifiedName(OS, getPrintingPolicy());
-    std::tie(Quals, GVName) = OS.str().rsplit("::");
+  if (!RD) {
+    llvm::raw_svector_ostream QOS(QualifiedGV);
+    VD->printQualifiedName(QOS, PP);
+    std::tie(Quals, GVName) = QOS.str().rsplit("::");
     if (GVName.empty())
       std::swap(Quals, GVName);
   }
 
-  SmallString<128> InitName;
+  SmallString<256> InitName;
   llvm::raw_svector_ostream OS(InitName);
-  if (!Quals.empty())
+  if (RD && VTSD) {
+    printCodeViewRecordName(OS, RD, PP, AST);
+    OS << "::";
+  } else if (!Quals.empty()) {
     OS << Quals << "::";
+  }
 
   switch (StubKind) {
   case DynamicInitKind::NoStub:
@@ -3089,14 +3140,14 @@ StringRef CGDebugInfo::getDynamicInitializerName(const VarDecl *VD,
     break;
   }
 
-  OS << GVName;
-
-  // Add any template specialization args.
-  if (const auto *VTpl = dyn_cast<VarTemplateSpecializationDecl>(VD)) {
-    printTemplateArgumentList(OS, VTpl->getTemplateArgs().asArray(),
-                              getPrintingPolicy());
+  if (RD) {
+    printCodeViewRecordName(OS, RD, PP, AST);
+    OS << "::" << *VD;
+  } else {
+    OS << GVName;
   }
-
+  if (VTSD)
+    printTemplateArgumentList(OS, VTSD->getTemplateArgs().asArray(), PP);
   OS << '\'';
 
   return internString(OS.str());
