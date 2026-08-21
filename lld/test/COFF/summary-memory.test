@@ -1,0 +1,11 @@
+Check the memory usage section of /summary, with and without a PDB.
+
+RUN: lld-link %S/Inputs/precomp-a.obj %S/Inputs/precomp-b.obj %S/Inputs/precomp.obj /nodefaultlib /entry:main /debug /pdb:%t.pdb /out:%t.exe /summary | FileCheck %s
+RUN: lld-link %S/Inputs/precomp-a.obj %S/Inputs/precomp-b.obj %S/Inputs/precomp.obj /nodefaultlib /entry:main /out:%t.exe /summary | FileCheck %s
+
+CHECK:                                   Memory usage
+CHECK-NEXT: --------------------------------------------------------------------------------
+CHECK:      {{[0-9,]+}} {{.*}}SectionChunk ({{[0-9]+}} B/object)
+CHECK:      {{[0-9,]+}} Interned strings & misc (bAlloc)
+CHECK-NEXT: {{[0-9,]+}} Total make<> arena memory
+CHECK-NEXT: {{[0-9,]+}} Input file buffers

@@ -277,6 +277,7 @@ void LinkerDriver::addFile(InputFile *file) {
 
 MemoryBufferRef LinkerDriver::takeBuffer(std::unique_ptr<MemoryBuffer> mb) {
   MemoryBufferRef mbref = *mb;
+  totalMappedFileBytes += mbref.getBufferSize();
   make<std::unique_ptr<MemoryBuffer>>(std::move(mb)); // take ownership
 
   if (ctx.driver.tar)
