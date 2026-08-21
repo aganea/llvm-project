@@ -21,7 +21,9 @@
 #ifndef LLD_COMMON_MEMORY_H
 #define LLD_COMMON_MEMORY_H
 
+#include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Allocator.h"
+#include "llvm/Support/TypeName.h"
 
 namespace lld {
 // Several functions in this file use thread_local allocators. The use cases
@@ -43,6 +45,16 @@ inline llvm::BumpPtrAllocator &bAllocThreadLocal() {
 // SpecificAlloc<> instances.
 struct SpecificAllocBase {
   virtual ~SpecificAllocBase() = default;
+
+  // Introspection used by getArenaAllocStats() to report per-type memory usage.
+  // Total bytes reserved by this arena. Since arena objects are never freed
+  // individually, this is also the peak memory held for the arena's type.
+  virtual size_t getTotalMemory() const = 0;
+  // Size in bytes of a single object of the arena's type (sizeof(T)).
+  virtual size_t getObjectSize() const = 0;
+  // Human-readable type name, e.g. "lld::coff::SectionChunk".
+  virtual llvm::StringRef getTypeName() const = 0;
+
   static SpecificAllocBase *getOrCreate(void *tag, size_t size, size_t align,
                                         SpecificAllocBase *(&creator)(void *));
 };
@@ -52,6 +64,9 @@ template <class T> struct SpecificAlloc : public SpecificAllocBase {
   static SpecificAllocBase *create(void *storage) {
     return new (storage) SpecificAlloc<T>();
   }
+  size_t getTotalMemory() const override { return alloc.getTotalMemory(); }
+  size_t getObjectSize() const override { return sizeof(T); }
+  llvm::StringRef getTypeName() const override { return llvm::getTypeName<T>(); }
   llvm::SpecificBumpPtrAllocator<T> alloc;
   static int tag;
 };

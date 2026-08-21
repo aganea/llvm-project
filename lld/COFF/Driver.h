@@ -102,6 +102,13 @@ public:
 
   std::unique_ptr<llvm::TarWriter> tar; // for /linkrepro
 
+  // Running total of bytes held by owned input MemoryBuffers (each physical
+  // file mmap'd, or read into memory when mmap is unavailable). Accumulated in
+  // takeBuffer() and reported by /summary. Archive members are MemoryBufferRef
+  // sub-ranges of their archive's buffer, so they are counted once via the
+  // archive and never double-counted here.
+  uint64_t totalMappedFileBytes = 0;
+
   void pullArm64ECIcallHelper();
 
 private:
