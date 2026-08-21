@@ -3162,5 +3162,29 @@ void Writer::printSummary() {
   if (hasStats)
     stream << ctx.pdbStats->largeInputTypeRecs;
 
+  // The make<T>() arenas are only freed at teardown, so these sizes are also
+  // their peak sizes. Heap allocations (DenseMaps, the PDB builder, LTO, ...)
+  // are not itemized and only show up in the difference with the peak RSS.
+  stream << '\n'
+         << center_justify("Memory usage", 80) << '\n'
+         << std::string(80, '-') << '\n';
+  uint64_t totalArena = 0;
+  for (const ArenaAllocStat &s : getArenaAllocStats()) {
+    totalArena += s.totalMemory;
+    print(s.totalMemory, s.typeName.str() + " (" +
+                             std::to_string(s.objectSize) + " B/object)");
+  }
+  uint64_t bAllocBytes = bAlloc().getTotalMemory();
+  print(bAllocBytes, "Interned strings & misc (bAlloc)");
+  print(totalArena, "Total make<> arena memory");
+  uint64_t inputBufs = ctx.driver.totalMappedFileBytes;
+  print(inputBufs, "Input file buffers");
+  if (size_t peakRSS = getPeakRSS()) {
+    uint64_t accounted = totalArena + bAllocBytes + inputBufs;
+    print(peakRSS, "Peak working set, whole process (OS)");
+    if (peakRSS > accounted)
+      print(peakRSS - accounted, "Unaccounted (heap allocations, output)");
+  }
+
   Msg(ctx) << buffer;
 }
