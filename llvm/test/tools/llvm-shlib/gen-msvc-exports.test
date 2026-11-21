@@ -1,0 +1,37 @@
+## Check that gen-msvc-exports.py collects the LLVM* functions defined in both
+## COFF and bitcode members. llvm-nm prints a run of dashes instead of an
+## address for the latter, which is what the libraries contain in LTO builds.
+
+# REQUIRES: x86-registered-target
+
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llvm-mc -filetype=obj -triple=x86_64-pc-windows-msvc %t/coff.s -o %t/coff.obj
+# RUN: llvm-as %t/bitcode.ll -o %t/bitcode.bc
+# RUN: llvm-ar rcs %t/coff.lib %t/coff.obj
+# RUN: llvm-ar rcs %t/bitcode.lib %t/bitcode.bc
+# RUN: %python %llvm_src_root/tools/llvm-shlib/gen-msvc-exports.py --nm llvm-nm \
+# RUN:   -o %t/exports %t/coff.lib %t/bitcode.lib
+# RUN: FileCheck %s --input-file=%t/exports --implicit-check-not=NotExported
+
+# CHECK:      LLVMFromCOFF
+# CHECK-NEXT: LLVMFromBitcode
+
+#--- coff.s
+  .text
+  .globl LLVMFromCOFF
+LLVMFromCOFF:
+  retq
+  .globl NotExportedCOFF
+NotExportedCOFF:
+  retq
+
+#--- bitcode.ll
+target triple = "x86_64-pc-windows-msvc"
+
+define void @LLVMFromBitcode() {
+  ret void
+}
+
+define void @NotExportedBitcode() {
+  ret void
+}

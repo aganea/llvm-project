@@ -28,9 +28,12 @@ import argparse
 import re
 
 
+# llvm-nm prints a run of dashes instead of an address for symbols defined in
+# bitcode members, which is what the libraries contain when LLVM is built
+# with LTO.
 _UNDERSCORE_REGEX = {
-    False: re.compile(r"^\w+\s+T\s+(LLVM.*)$"),
-    True: re.compile(r"^\w+\s+T\s+_(LLVM.*)$"),
+    False: re.compile(r"^[\w-]+\s+T\s+(LLVM.*)$"),
+    True: re.compile(r"^[\w-]+\s+T\s+_(LLVM.*)$"),
 }
 
 
