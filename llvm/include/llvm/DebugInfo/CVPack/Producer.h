@@ -50,6 +50,9 @@ struct PackOptions {
   std::optional<PackId> Base;
   /// Delete the packs of the first directory that no packed object needs.
   bool Prune = false;
+  /// PROTOTYPE. Also move the raw data of the COMDAT sections that objects
+  /// repeat, such as the code of inline functions, to the pack.
+  bool PackSections = true;
   /// Called with each warning, and with each progress message. Either may be
   /// empty. The calls come from one thread at a time.
   std::function<void(const Twine &)> Warn;

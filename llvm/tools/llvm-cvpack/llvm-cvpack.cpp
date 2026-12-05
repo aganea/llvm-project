@@ -11,6 +11,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "FunctionDebugKeys.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/DebugInfo/CVPack/Materialize.h"
@@ -48,6 +49,10 @@ static cl::SubCommand
     MaterializeCommand("materialize",
                        "Restore the original bytes of a packed object");
 static cl::SubCommand DumpCommand("dump", "Print the records of packs");
+static cl::SubCommand
+    FunctionKeysCommand("function-keys",
+                        "PROTOTYPE. Write keys of the debug info of each "
+                        "function of an object, for measurements");
 
 static cl::list<std::string> PackPaths(
     "pack-path",
@@ -87,6 +92,12 @@ static cl::opt<bool>
                    "directory that receives new packs"),
           cl::sub(PackCommand), cl::sub(RebaseCommand),
           cl::cat(CVPackCategory));
+static cl::opt<bool>
+    NoSections("no-sections",
+               cl::desc("PROTOTYPE. Keep the code and data of COMDAT sections "
+                        "in the objects: pack debug info only"),
+               cl::sub(PackCommand), cl::sub(RebaseCommand),
+               cl::cat(CVPackCategory));
 static cl::opt<bool> Verbose("verbose",
                              cl::desc("Print the phases of the run, a "
                                       "summary, and why objects were left "
@@ -101,11 +112,13 @@ static cl::opt<unsigned>
 
 static cl::opt<std::string>
     PackedObject(cl::Positional, cl::desc("<packed object>"), cl::Required,
-                 cl::sub(MaterializeCommand), cl::cat(CVPackCategory));
+                 cl::sub(MaterializeCommand), cl::sub(FunctionKeysCommand),
+                 cl::cat(CVPackCategory));
 static cl::opt<std::string>
     OutputFile("o", cl::desc("The restored object ('-' for stdout)"),
                cl::value_desc("file"), cl::Required,
-               cl::sub(MaterializeCommand), cl::cat(CVPackCategory));
+               cl::sub(MaterializeCommand), cl::sub(FunctionKeysCommand),
+               cl::cat(CVPackCategory));
 
 static cl::list<std::string> InputPacks(cl::Positional, cl::desc("<pack>..."),
                                         cl::OneOrMore, cl::sub(DumpCommand),
@@ -133,6 +146,7 @@ static Error pack(bool Rebase) {
   Options.StagingDirectory = OutputDirectory;
   Options.Rebase = Rebase;
   Options.Prune = Prune;
+  Options.PackSections = !NoSections;
   // By default the packs are next to the objects packed against them, where
   // a linker finds them without an option.
   if (Options.PackPaths.empty())
@@ -224,6 +238,7 @@ static Error dump(StringRef Path) {
   Printer.printNumber("Symbols", Pack->Symbols.size());
   Printer.printNumber("Files", Pack->Files.size());
   Printer.printNumber("Functions", Pack->Functions.size());
+  Printer.printNumber("SectionContents", Pack->SectionContents.size());
   TypeDumpVisitor TypeDumper(Types, &Printer, false);
   if (Error E = visitTypeStream(Types, TypeDumper))
     return createFileError(Path, std::move(E));
@@ -245,6 +260,10 @@ static Error run() {
     return pack(/*Rebase=*/true);
   if (MaterializeCommand)
     return materialize();
+  if (FunctionKeysCommand)
+    return writeToOutput(OutputFile, [&](raw_ostream &OS) {
+      return writeFunctionDebugKeys(PackedObject, OS);
+    });
   for (const std::string &Path : InputPacks)
     if (Error E = dump(Path))
       return E;
@@ -264,7 +283,8 @@ int main(int Argc, char **Argv) {
       Argc, Argv,
       "llvm-cvpack: share the CodeView debug info of COFF objects\n");
 
-  if (!PackCommand && !RebaseCommand && !MaterializeCommand && !DumpCommand) {
+  if (!PackCommand && !RebaseCommand && !MaterializeCommand && !DumpCommand &&
+      !FunctionKeysCommand) {
     cl::PrintHelpMessage();
     return 1;
   }

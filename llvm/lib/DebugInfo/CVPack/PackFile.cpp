@@ -25,6 +25,7 @@
 #include "llvm/Object/COFF.h"
 #include "llvm/Support/BLAKE3.h"
 #include "llvm/Support/Endian.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 #include <map>
@@ -54,9 +55,8 @@ getPackSections(ArrayRef<uint8_t> FileData) {
       *reinterpret_cast<const object::coff_file_header *>(FileData.data());
   if (FileHeader.Machine == COFF::IMAGE_FILE_MACHINE_UNKNOWN)
     return malformedRecord("CodeView pack COFF file has no machine");
-  if (Table->size() != 2 && Table->size() != 3)
-    return malformedRecord(
-        "CodeView pack must have two or three COFF sections");
+  if (Table->size() < 2 || Table->size() > 4)
+    return malformedRecord("CodeView pack must have two to four COFF sections");
   if (Layout.SymbolTable != 0 || Table->object().getRawNumberOfSymbols() != 0)
     return malformedRecord("CodeView pack COFF file has a symbol table");
   if (FileHeader.SizeOfOptionalHeader != 0)
@@ -70,7 +70,8 @@ getPackSections(ArrayRef<uint8_t> FileData) {
   for (uint32_t I = 1; I <= Table->size(); ++I) {
     const object::coff_section &Header = Table->header(I);
     StringRef Name = Table->name(I);
-    if (Name != ".debug$T" && Name != ".debug$S" && Name != ".debug$H")
+    if (Name != ".debug$T" && Name != ".debug$S" && Name != ".debug$H" &&
+        Name != PackContentsSectionName)
       return malformedRecord(
           "CodeView pack COFF file has a non-CodeView section");
     for (const COFFSectionView &Existing : Sections)
@@ -124,7 +125,8 @@ static Error validateRawCodeViewRecords(ArrayRef<ArrayRef<uint8_t>> Records,
             "CodeView pack contains an unsupported symbol record");
     } else if (Kind == TypeLeafKind::LF_CVPACK_LIST ||
                Kind == TypeLeafKind::LF_CVPACK_ORIGIN ||
-               Kind == TypeLeafKind::LF_CVPACK_MAP) {
+               Kind == TypeLeafKind::LF_CVPACK_MAP ||
+               Kind == TypeLeafKind::LF_CVPACK_SECTIONS) {
       return malformedRecord(
           "CodeView pack inline records contain a leading record");
     }
@@ -143,6 +145,7 @@ llvm::codeview::cvpack::readPackFile(ArrayRef<uint8_t> FileData,
   const COFFSectionView *TypeSection = nullptr;
   const COFFSectionView *SymbolSection = nullptr;
   const COFFSectionView *HashSection = nullptr;
+  const COFFSectionView *ContentsSection = nullptr;
   for (const COFFSectionView &Section : *SectionsOrErr) {
     if (Section.Name == ".debug$T")
       TypeSection = &Section;
@@ -150,6 +153,8 @@ llvm::codeview::cvpack::readPackFile(ArrayRef<uint8_t> FileData,
       SymbolSection = &Section;
     else if (Section.Name == ".debug$H")
       HashSection = &Section;
+    else if (Section.Name == PackContentsSectionName)
+      ContentsSection = &Section;
   }
   if (!TypeSection || TypeSection->Contents.size() < 4 ||
       read32le(TypeSection->Contents.data()) != COFF::DEBUG_SECTION_MAGIC)
@@ -188,7 +193,8 @@ llvm::codeview::cvpack::readPackFile(ArrayRef<uint8_t> FileData,
     TypeLeafKind Kind = Record.kind();
     if (Kind == TypeLeafKind::LF_CVPACK_LIST ||
         Kind == TypeLeafKind::LF_CVPACK_ORIGIN ||
-        Kind == TypeLeafKind::LF_CVPACK_MAP)
+        Kind == TypeLeafKind::LF_CVPACK_MAP ||
+        Kind == TypeLeafKind::LF_CVPACK_SECTIONS)
       return malformedRecord("CodeView pack cannot contain a pack record");
     Pack.Types.push_back(Record);
   }
@@ -202,6 +208,13 @@ llvm::codeview::cvpack::readPackFile(ArrayRef<uint8_t> FileData,
         H.size() - 8 != 8 * uint64_t(Pack.Types.size()))
       return malformedRecord("invalid .debug$H section in CodeView pack");
     Pack.GlobalHashes = H.drop_front(8);
+  }
+
+  if (ContentsSection) {
+    auto Contents = decodePackSectionContents(ContentsSection->Contents);
+    if (!Contents)
+      return Contents.takeError();
+    Pack.SectionContents = std::move(*Contents);
   }
 
   if (SymbolSection) {
@@ -332,7 +345,17 @@ llvm::codeview::cvpack::writePackFile(const PackContents &Contents) {
     for (const GloballyHashedType &Hash : GloballyHashedType::hashTypes(Types))
       appendBytes(HashData, Hash.Hash);
   }
-  uint16_t SectionCount = HashData.empty() ? 2 : 3;
+  std::vector<uint8_t> ContentsData;
+  if (!Contents.SectionContents.empty()) {
+    uint64_t Size = 4 + 4 * uint64_t(Contents.SectionContents.size());
+    for (ArrayRef<uint8_t> Entry : Contents.SectionContents)
+      Size += alignTo(Entry.size(), 4);
+    if (Size > std::numeric_limits<uint32_t>::max())
+      return malformedRecord("CodeView pack section contents are too large");
+    ContentsData.reserve(Size);
+    encodePackSectionContents(Contents.SectionContents, ContentsData);
+  }
+  uint16_t SectionCount = 2 + !HashData.empty() + !ContentsData.empty();
   std::vector<uint8_t> FileData(sizeof(object::coff_file_header) +
                                     SectionCount * sizeof(object::coff_section),
                                 0);
@@ -362,8 +385,13 @@ llvm::codeview::cvpack::writePackFile(const PackContents &Contents) {
     return std::move(E);
   if (Error E = writeSection(2, ".debug$S", SymbolData))
     return std::move(E);
+  uint32_t NextSection = 3;
   if (!HashData.empty())
-    if (Error E = writeSection(3, ".debug$H", HashData))
+    if (Error E = writeSection(NextSection++, ".debug$H", HashData))
+      return std::move(E);
+  if (!ContentsData.empty())
+    if (Error E =
+            writeSection(NextSection++, PackContentsSectionName, ContentsData))
       return std::move(E);
   if (FileData.size() > std::numeric_limits<uint32_t>::max())
     return malformedRecord("CodeView pack COFF file is too large");

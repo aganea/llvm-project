@@ -772,6 +772,9 @@ StringRef SectionChunk::getDebugName() const {
 }
 
 ArrayRef<uint8_t> SectionChunk::getContents() const {
+  // A section whose content is in the object's CodeView pack.
+  if (std::optional<size_t> i = file->cvPackSectionIndex(header))
+    return file->cvPackSectionContents[*i];
   ArrayRef<uint8_t> a;
   cantFail(file->getCOFFObj()->getSectionContents(header, a));
   return a;
@@ -824,6 +827,8 @@ void SectionChunk::replace(SectionChunk *other) {
 }
 
 uint32_t SectionChunk::getSectionNumber() const {
+  if (std::optional<size_t> i = file->cvPackSectionIndex(header))
+    return file->cvPackSectionNumbers[*i];
   DataRefImpl r;
   r.p = reinterpret_cast<uintptr_t>(header);
   SectionRef s(r, file->getCOFFObj());

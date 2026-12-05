@@ -363,6 +363,11 @@ void ObjFile::parse() {
 }
 
 const coff_section *ObjFile::getSection(uint32_t i) {
+  if (LLVM_UNLIKELY(!cvPackSectionNumbers.empty())) {
+    auto it = llvm::lower_bound(cvPackSectionNumbers, i);
+    if (it != cvPackSectionNumbers.end() && *it == i)
+      return &cvPackSectionHeaders[it - cvPackSectionNumbers.begin()];
+  }
   auto sec = coffObj->getSection(i);
   if (!sec)
     Fatal(symtab.ctx) << "getSection failed: #" << i << ": " << sec.takeError();
@@ -377,7 +382,99 @@ const coff_section *ObjFile::getSection(uint32_t i) {
 // valid SectionChunk for that section.
 static SectionChunk *const pendingComdat = reinterpret_cast<SectionChunk *>(1);
 
+// PROTOTYPE. A packed object can leave the content of its COMDAT sections,
+// such as the code of inline functions, to its CodeView pack: the section
+// holds a reference, and LF_CVPACK_SECTIONS records at the start of the type
+// stream list those sections. Their chunks get the content of the pack, which
+// is mapped and not copied: only the sections that the link keeps are read.
+// This is needed with or without /debug.
+void ObjFile::readCVPackSections() {
+  COFFLinkerContext &ctx = symtab.ctx;
+  uint32_t numSections = coffObj->getNumberOfSections();
+  ArrayRef<uint8_t> types;
+  for (uint32_t i = 1; i <= numSections && types.empty(); ++i) {
+    const coff_section *sec = getSection(i);
+    if (sec->Characteristics & IMAGE_SCN_LNK_COMDAT)
+      continue;
+    Expected<StringRef> name = coffObj->getSectionName(sec);
+    if (!name) {
+      consumeError(name.takeError());
+      continue;
+    }
+    if (*name != ".debug$T")
+      continue;
+    if (Error e = coffObj->getSectionContents(sec, types)) {
+      consumeError(std::move(e));
+      return;
+    }
+  }
+  if (!isPackedTypeStream(types))
+    return;
+
+  // The leading records: the pack list, the origin, the section lists.
+  ArrayRef<uint8_t> stream = types.drop_front(sizeof(uint32_t));
+  std::optional<PackId> id;
+  std::vector<CVType> lists;
+  for (size_t offset = 0; stream.size() - offset >= sizeof(RecordPrefix);) {
+    size_t size = size_t(read16le(stream.data() + offset)) + 2;
+    if (size < sizeof(RecordPrefix) || size > stream.size() - offset)
+      break;
+    CVType record(stream.slice(offset, size));
+    if (!id) {
+      auto decoded = decodePackList(record);
+      if (!decoded) {
+        // Reported when the types are read.
+        consumeError(decoded.takeError());
+        return;
+      }
+      id = *decoded;
+    } else if (record.kind() == TypeLeafKind::LF_CVPACK_SECTIONS) {
+      lists.push_back(record);
+    } else if (record.kind() != TypeLeafKind::LF_CVPACK_ORIGIN) {
+      break;
+    }
+    offset += size;
+  }
+  if (lists.empty())
+    return;
+  auto sections = decodeSectionList(lists);
+  if (!sections)
+    Fatal(ctx) << "invalid CodeView pack section list in " << toString(this)
+               << ": " << sections.takeError();
+  auto pack = loadCVPack(ctx, *id, this);
+  if (!pack)
+    Fatal(ctx) << pack.takeError();
+  const PackFileView &view = (*pack)->view();
+
+  std::vector<coff_section> headers;
+  std::vector<ArrayRef<uint8_t>> contents;
+  headers.reserve(sections->size());
+  contents.reserve(sections->size());
+  for (uint32_t i : *sections) {
+    ArrayRef<uint8_t> data;
+    std::optional<SectionContentRef> ref;
+    if (i <= numSections) {
+      if (Error e = coffObj->getSectionContents(getSection(i), data))
+        consumeError(std::move(e));
+      else
+        ref = decodeSectionContentRef(data);
+    }
+    if (!ref || ref->Slot != 0 || ref->Ordinal >= view.SectionContents.size() ||
+        view.SectionContents[ref->Ordinal].size() != ref->OriginalSize)
+      Fatal(ctx) << "invalid CodeView pack section reference in "
+                 << toString(this) << ": section " << i;
+    coff_section header = *getSection(i);
+    header.SizeOfRawData = ref->OriginalSize;
+    headers.push_back(header);
+    contents.push_back(view.SectionContents[ref->Ordinal]);
+  }
+  cvPackSectionHeaders = std::move(headers);
+  cvPackSectionContents = std::move(contents);
+  cvPackSectionNumbers = std::move(*sections);
+}
+
 void ObjFile::initializeChunks() {
+  readCVPackSections();
   uint32_t numSections = coffObj->getNumberOfSections();
   sparseChunks.resize(numSections + 1);
   for (uint32_t i = 1; i < numSections + 1; ++i) {

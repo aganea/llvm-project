@@ -50,6 +50,9 @@ struct PackFileView {
   /// offsets replaced by indices into Files.
   std::vector<PackFileEntry> Files;
   std::vector<ArrayRef<uint8_t>> Functions;
+  /// PROTOTYPE. The raw data of COMDAT sections, such as the code of inline
+  /// functions, that objects refer to instead of holding their own copy.
+  std::vector<ArrayRef<uint8_t>> SectionContents;
   /// The BLAKE3 global hash of every record of Types, 8 bytes each, from the
   /// optional .debug$H section; empty without one.
   ArrayRef<uint8_t> GlobalHashes;
@@ -62,6 +65,7 @@ struct PackContents {
   std::vector<ArrayRef<uint8_t>> Symbols;
   std::vector<PackFileEntry> Files;
   std::vector<ArrayRef<uint8_t>> Functions;
+  std::vector<ArrayRef<uint8_t>> SectionContents;
   /// Write a .debug$H section with the global hash of every type record, so
   /// that readers need not compute them.
   bool WriteGlobalHashes = false;

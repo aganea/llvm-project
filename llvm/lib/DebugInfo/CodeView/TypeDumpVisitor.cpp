@@ -36,6 +36,8 @@ static StringRef getLeafTypeName(TypeLeafKind LT) {
     return "LF_CVPACK_ORIGIN";
   case TypeLeafKind::LF_CVPACK_MAP:
     return "LF_CVPACK_MAP";
+  case TypeLeafKind::LF_CVPACK_SECTIONS:
+    return "LF_CVPACK_SECTIONS";
   default:
     break;
   }
@@ -92,7 +94,8 @@ Error TypeDumpVisitor::visitTypeBegin(CVType &Record, TypeIndex Index) {
   TypeLeafKind Kind = Record.kind();
   bool IsCVPackRecord = Kind == TypeLeafKind::LF_CVPACK_LIST ||
                         Kind == TypeLeafKind::LF_CVPACK_ORIGIN ||
-                        Kind == TypeLeafKind::LF_CVPACK_MAP;
+                        Kind == TypeLeafKind::LF_CVPACK_MAP ||
+                        Kind == TypeLeafKind::LF_CVPACK_SECTIONS;
   if (IsCVPackRecord) {
     HasCVPacks = true;
   } else if (HasCVPacks) {
@@ -425,6 +428,15 @@ Error TypeDumpVisitor::visitUnknownType(CVType &Record) {
       W->printNumber("FirstDelta", Entry.FirstDelta);
     }
     llvm::append_range(CVPackMap.Entries, Map->Entries);
+    return Error::success();
+  }
+  case TypeLeafKind::LF_CVPACK_SECTIONS: {
+    CVType ListRecord[] = {Record};
+    auto Sections = cvpack::decodeSectionList(ListRecord);
+    if (!Sections)
+      return Sections.takeError();
+    W->printNumber("SectionCount", Sections->size());
+    W->printList("Sections", ArrayRef<uint32_t>(*Sections));
     return Error::success();
   }
   default:

@@ -93,17 +93,24 @@ Expected<std::vector<uint8_t>> llvm::codeview::cvpack::materializeObject(
     return PackOrErr.takeError();
   const PackFileView &Pack = (*PackOrErr)->View;
 
+  std::vector<CVType> SectionRecords;
   std::vector<CVType> MapRecords;
   std::vector<CVType> InlineRecords;
   for (size_t I = 2; I != Records.size(); ++I) {
     TypeLeafKind Kind = Records[I].kind();
+    if (Kind == TypeLeafKind::LF_CVPACK_SECTIONS && MapRecords.empty() &&
+        InlineRecords.empty()) {
+      SectionRecords.push_back(Records[I]);
+      continue;
+    }
     if (Kind == TypeLeafKind::LF_CVPACK_MAP && InlineRecords.empty()) {
       MapRecords.push_back(Records[I]);
       continue;
     }
     if (Kind == TypeLeafKind::LF_CVPACK_LIST ||
         Kind == TypeLeafKind::LF_CVPACK_ORIGIN ||
-        Kind == TypeLeafKind::LF_CVPACK_MAP)
+        Kind == TypeLeafKind::LF_CVPACK_MAP ||
+        Kind == TypeLeafKind::LF_CVPACK_SECTIONS)
       return malformedRecord("misplaced CodeView pack bookkeeping record");
     InlineRecords.push_back(Records[I]);
   }
@@ -380,6 +387,26 @@ Expected<std::vector<uint8_t>> llvm::codeview::cvpack::materializeObject(
       return std::move(E);
     if (R.Data.size() != Ref->OriginalSize)
       return malformedRecord("function reference has the wrong size");
+    R.Spans.push_back({0, 0, Ref->OriginalSize});
+    Replacements.push_back(std::move(R));
+  }
+
+  // Sections whose content moved to the pack. As for function debug info,
+  // their relocations were kept at their original offsets.
+  auto PackedSections = decodeSectionList(SectionRecords);
+  if (!PackedSections)
+    return PackedSections.takeError();
+  for (uint32_t I : *PackedSections) {
+    auto Contents = sectionContents(I);
+    if (!Contents)
+      return Contents.takeError();
+    std::optional<SectionContentRef> Ref = decodeSectionContentRef(*Contents);
+    if (!Ref || Ref->Slot != 0 || Ref->Ordinal >= Pack.SectionContents.size() ||
+        Pack.SectionContents[Ref->Ordinal].size() != Ref->OriginalSize)
+      return malformedRecord("section reference names a missing pack entry");
+    SectionReplacement R;
+    R.SectionIndex = I;
+    appendBytes(R.Data, Pack.SectionContents[Ref->Ordinal]);
     R.Spans.push_back({0, 0, Ref->OriginalSize});
     Replacements.push_back(std::move(R));
   }

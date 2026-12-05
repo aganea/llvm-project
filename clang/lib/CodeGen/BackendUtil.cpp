@@ -14,6 +14,7 @@
 #include "clang/Basic/DiagnosticFrontend.h"
 #include "clang/Basic/LangOptions.h"
 #include "clang/Basic/TargetOptions.h"
+#include "clang/Basic/Version.h"
 #include "clang/Frontend/Utils.h"
 #include "clang/Lex/HeaderSearchOptions.h"
 #include "llvm/ADT/StringExtras.h"
@@ -107,6 +108,7 @@
 #include "llvm/Transforms/Utils/AssignGUID.h"
 #include "llvm/Transforms/Utils/Debugify.h"
 #include "llvm/Transforms/Utils/DynamicDebugging.h"
+#include "llvm/Transforms/Utils/FunctionDigest.h"
 #include "llvm/Transforms/Utils/Mem2Reg.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 #include <limits>
@@ -626,6 +628,50 @@ static OptimizationLevel mapToLevel(const CodeGenOptions &Opts) {
   case 3:
     return OptimizationLevel::O3;
   }
+}
+
+/// PROTOTYPE. What stands, in the digest of a function, for this compiler and
+/// its options: the compiler's version and its command line, without the
+/// options that only reach the front end, or that name the files of this
+/// compilation. What the front end does with those is in the IR, which the
+/// digest covers.
+static std::string getFunctionDigestEnvironment(CompilerInstance &CI) {
+  CompilerInvocation Invocation(CI.getInvocation());
+  Invocation.getHeaderSearchOpts() = HeaderSearchOptions();
+  Invocation.getPreprocessorOpts() = PreprocessorOptions();
+  Invocation.getDependencyOutputOpts() = DependencyOutputOptions();
+  Invocation.getDiagnosticOpts() = DiagnosticOptions();
+  Invocation.getFileSystemOpts() = FileSystemOptions();
+
+  // Options passed to LLVM can change the code.
+  FrontendOptions &FrontendOpts = Invocation.getFrontendOpts();
+  std::vector<std::string> LLVMArgs;
+  for (const std::string &Arg : FrontendOpts.LLVMArgs)
+    if (!StringRef(Arg).starts_with("-function-digest-"))
+      LLVMArgs.push_back(Arg);
+  InputKind DashX = FrontendOpts.DashX;
+  FrontendOpts = FrontendOptions();
+  FrontendOpts.DashX = DashX;
+  FrontendOpts.LLVMArgs = std::move(LLVMArgs);
+
+  CodeGenOptions &CGOpts = Invocation.getCodeGenOpts();
+  CGOpts.MainFileName.clear();
+  CGOpts.DebugCompilationDir.clear();
+  CGOpts.CoverageCompilationDir.clear();
+  CGOpts.ObjectFilenameForDebug.clear();
+  CGOpts.DwarfDebugFlags.clear();
+  CGOpts.RecordCommandLine.clear();
+  CGOpts.CoverageNotesFile.clear();
+  CGOpts.CoverageDataFile.clear();
+  CGOpts.SplitDwarfFile.clear();
+  CGOpts.SplitDwarfOutput.clear();
+
+  std::string Environment = getClangFullVersion();
+  for (const std::string &Arg : Invocation.getCC1CommandLine()) {
+    Environment += '\n';
+    Environment += Arg;
+  }
+  return Environment;
 }
 
 static void addKCFIPass(const Triple &TargetTriple, const LangOptions &LangOpts,
@@ -1150,6 +1196,15 @@ void EmitAssemblyHelper::RunOptimizationPipeline(
       });
     }
 
+    // PROTOTYPE: write the digest of every function. This is registered
+    // last, to hash what the passes above leave.
+    if (!llvm::getFunctionDigestOutputFile().empty())
+      PB.registerPipelineStartEPCallback(
+          [Environment = getFunctionDigestEnvironment(CI)](
+              ModulePassManager &MPM, OptimizationLevel Level) {
+            MPM.addPass(FunctionDigestWriterPass(Environment));
+          });
+
     if (CodeGenOpts.FatLTO) {
       MPM.addPass(PB.buildFatLTODefaultPipeline(
           Level, PrepareForThinLTO,
@@ -1182,6 +1237,16 @@ void EmitAssemblyHelper::RunOptimizationPipeline(
   if (LangOpts.HIPStdPar && !LangOpts.CUDAIsDevice &&
       LangOpts.HIPStdParInterposeAlloc)
     MPM.addPass(HipStdParAllocationInterpositionPass());
+
+  // PROTOTYPE: write the digest of every function as the code generator gets
+  // it.
+  if (actionRequiresCodeGen(Action) &&
+      !llvm::getFunctionDigestOutputFile(
+           llvm::FunctionDigestKind::BeforeCodeGen)
+           .empty())
+    MPM.addPass(
+        FunctionDigestWriterPass(getFunctionDigestEnvironment(CI),
+                                 llvm::FunctionDigestKind::BeforeCodeGen));
 
   // Add a verifier pass if requested. We don't have to do this if the action
   // requires code generation because there will already be a verifier pass in

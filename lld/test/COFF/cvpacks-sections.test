@@ -1,0 +1,88 @@
+PROTOTYPE. The raw data of the COMDAT sections that objects repeat, such as the
+code of inline functions, moves to the pack as well: each object keeps a
+12-byte reference in the section, with the section's relocations and symbols,
+and lists the sections that hold a reference in LF_CVPACK_SECTIONS. Packed
+objects materialize back to their exact bytes, and links of the packed objects
+are byte-identical to links of the originals, with or without /debug.
+
+The inputs are those of cvpacks-functions.test. Counter::bump (49 bytes) is in
+both objects; twice and pick<int> are smaller than what a reference is worth.
+
+RUN: rm -rf %t && mkdir -p %t/orig %t/work
+RUN: yaml2obj %S/Inputs/cvpacks-fn-a.yaml -o %t/orig/a.obj
+RUN: yaml2obj %S/Inputs/cvpacks-fn-b.yaml -o %t/orig/b.obj
+
+RUN: llvm-cvpack pack --verbose --pack-path=%t/packs \
+RUN:   --out-dir=%t/stage %t/orig/a.obj %t/orig/b.obj | FileCheck %s --check-prefix=LOG
+LOG: 2 sections (98 bytes) moved to 1 pack section contents
+
+RUN: llvm-readobj --codeview %t/stage/a.obj | FileCheck %s --check-prefix=LIST
+LIST:      LF_CVPACK_ORIGIN {
+LIST:      LF_CVPACK_SECTIONS {
+LIST-NEXT:   TypeLeafKind: LF_CVPACK_SECTIONS (0x1703)
+LIST-NEXT:   SectionCount: 1
+LIST-NEXT:   Sections: [7]
+LIST-NEXT: }
+LIST-NEXT: LF_CVPACK_MAP {
+
+RUN: llvm-readobj --sections %t/orig/a.obj | FileCheck %s --check-prefix=BEFORE
+RUN: llvm-readobj --sections %t/stage/a.obj | FileCheck %s --check-prefix=AFTER
+BEFORE:      Number: 7
+BEFORE-NEXT: Name: .text
+BEFORE:      RawDataSize: 0x31
+AFTER:       Number: 7
+AFTER-NEXT:  Name: .text
+AFTER:       RawDataSize: 0xC
+
+RUN: %python -c "import json,shutil; p=json.load(open(r'%t/stage/cvpacks.json'))['packs'][0]; shutil.copyfile(r'%t/packs/' + p + '.cvp', r'%t/pack.cvp')"
+RUN: llvm-cvpack dump %t/pack.cvp | FileCheck %s --check-prefix=DUMP
+DUMP: Functions: 3
+DUMP-NEXT: SectionContents: 1
+RUN: llvm-readobj --sections %t/pack.cvp | FileCheck %s --check-prefix=PACK
+PACK: Name: .cvpdata
+
+Packed objects materialize back to their original bytes.
+RUN: llvm-cvpack materialize --pack-path=%t/packs %t/stage/a.obj -o %t/a.restored.obj
+RUN: llvm-cvpack materialize --pack-path=%t/packs %t/stage/b.obj -o %t/b.restored.obj
+RUN: %python %S/Inputs/check-files-equal.py %t/orig/a.obj %t/a.restored.obj
+RUN: %python %S/Inputs/check-files-equal.py %t/orig/b.obj %t/b.restored.obj
+
+Links of the packed objects are byte-identical to links of the originals. A
+link without /debug reads the pack too: the code is there. The packs are in a
+directory of their own, which every link names: the PDB records the options.
+RUN: %python -c "import shutil; [shutil.copyfile(r'%t/orig/' + f, r'%t/work/' + f) for f in ('a.obj', 'b.obj')]"
+RUN: lld-link /noentry /dll /nodefaultlib /timestamp:0 /opt:noref /libpath:%t/packs \
+RUN:   /out:%t/work/out.dll %t/work/a.obj %t/work/b.obj
+RUN: %python -c "import shutil; shutil.copyfile(r'%t/work/out.dll', r'%t/orig-nodebug.dll')"
+RUN: lld-link /noentry /dll /nodefaultlib /debug /timestamp:0 /pdbaltpath:fn.pdb /opt:noref /opt:icf \
+RUN:   /libpath:%t/packs /pdb:%t/work/out.pdb /out:%t/work/out.dll %t/work/a.obj %t/work/b.obj
+RUN: %python -c "import shutil; shutil.copyfile(r'%t/work/out.pdb', r'%t/orig.pdb'); shutil.copyfile(r'%t/work/out.dll', r'%t/orig.dll')"
+
+RUN: %python -c "import shutil; [shutil.copyfile(r'%t/stage/' + f, r'%t/work/' + f) for f in ('a.obj', 'b.obj')]"
+RUN: lld-link /noentry /dll /nodefaultlib /timestamp:0 /opt:noref /libpath:%t/packs \
+RUN:   /out:%t/work/out.dll %t/work/a.obj %t/work/b.obj
+RUN: %python %S/Inputs/check-files-equal.py %t/orig-nodebug.dll %t/work/out.dll
+RUN: lld-link /noentry /dll /nodefaultlib /debug /timestamp:0 /pdbaltpath:fn.pdb /opt:noref /opt:icf \
+RUN:   /libpath:%t/packs /pdb:%t/work/out.pdb /out:%t/work/out.dll %t/work/a.obj %t/work/b.obj
+RUN: %python %S/Inputs/check-files-equal.py %t/orig.pdb %t/work/out.pdb
+RUN: %python %S/Inputs/check-files-equal.py %t/orig.dll %t/work/out.dll
+
+Without its pack, a link fails even without /debug.
+RUN: env LLD_IN_TEST=1 not lld-link /noentry /dll /nodefaultlib /timestamp:0 /opt:noref \
+RUN:   /out:%t/work/out.dll %t/work/a.obj %t/work/b.obj 2>&1 | FileCheck %s --check-prefix=MISSING
+MISSING: missing CodeView pack
+
+Packing again against the pack reuses its section contents.
+RUN: llvm-cvpack pack --verbose --pack-path=%t/packs \
+RUN:   --out-dir=%t/stage2 %t/orig/a.obj %t/orig/b.obj | FileCheck %s --check-prefix=REUSE
+REUSE: 2 packed (2 reusing existing packs)
+REUSE: 2 sections (98 bytes) moved to 0 pack section contents
+RUN: %python %S/Inputs/check-files-equal.py %t/stage/a.obj %t/stage2/a.obj
+RUN: %python %S/Inputs/check-files-equal.py %t/stage/b.obj %t/stage2/b.obj
+
+With --no-sections, only debug info moves.
+RUN: llvm-cvpack rebase --verbose --no-sections --pack-path=%t/packs3 \
+RUN:   --out-dir=%t/stage3 %t/orig/a.obj %t/orig/b.obj | FileCheck %s --check-prefix=OFF
+OFF: 0 sections (0 bytes) moved to 0 pack section contents
+RUN: llvm-readobj --codeview %t/stage3/a.obj | FileCheck %s --check-prefix=NOLIST
+NOLIST-NOT: LF_CVPACK_SECTIONS

@@ -96,6 +96,12 @@ constexpr uint32_t Selected = NoIndex - 1;
 constexpr uint32_t SelectedBit = 0x80000000;
 constexpr uint32_t NoKey = 0x7fffffff;
 constexpr uint16_t BLAKE3HashAlg = 2; // GlobalTypeHashAlg::BLAKE3
+/// PROTOTYPE. What a section whose content moved to the pack costs its object:
+/// the reference it keeps and its entry in the section list.
+constexpr uint32_t SectionContentRefCost =
+    SectionContentRefSize + sizeof(uint32_t);
+/// Smaller sections are not worth a reference.
+constexpr uint32_t MinPackedSectionSize = 2 * SectionContentRefCost;
 
 namespace {
 struct KeyInfo {
@@ -245,6 +251,14 @@ struct FunctionDebug {
   uint32_t FirstFile = 0, NumFiles = 0; // in InputObject::FunctionFiles
 };
 
+/// PROTOTYPE. A COMDAT section whose raw data may move to the pack, such as
+/// the code of an inline function.
+struct SectionContent {
+  uint32_t Section = 0;
+  uint32_t Size = 0;
+  uint32_t KeyId = NoIndex;
+};
+
 struct InputObject {
   std::string Path;
   std::string SkipReason; // nonempty: stage this object unchanged
@@ -286,6 +300,11 @@ struct InputObject {
   std::vector<uint32_t> FunctionMapped;
   // COMDAT .debug$S sections that cannot move, by reason: count and bytes.
   std::map<std::string, std::pair<uint64_t, uint64_t>> FunctionSkips;
+
+  // COMDAT sections whose raw data may move to the pack, in section order.
+  // Per section: Selected, then the pack ordinal; NoIndex = kept.
+  std::vector<SectionContent> Contents;
+  std::vector<uint32_t> ContentMapped;
 
   bool packable() const { return SkipReason.empty() && !PassThrough; }
 };
@@ -492,7 +511,8 @@ static Error openView(const InputObject &Object, ObjectView &View,
 /// candidates.
 static void analyzeObject(InputObject &Object, CVPackResolver &Resolver,
                           KeyTable &TypeKeys, KeyTable &SymbolKeys,
-                          KeyTable &FunctionKeys, KeyTable &FileKeys) {
+                          KeyTable &FunctionKeys, KeyTable &FileKeys,
+                          KeyTable *ContentKeys) {
   auto fail = [&](const Twine &Reason) { Object.SkipReason = Reason.str(); };
   auto Buffer = MemoryBuffer::getFile(Object.Path, /*IsText=*/false,
                                       /*RequiresNullTerminator=*/false);
@@ -754,6 +774,39 @@ static void analyzeObject(InputObject &Object, CVPackResolver &Resolver,
     }
   }
 
+  // PROTOTYPE. COMDAT sections with content: the code, unwind data and
+  // constants of inline functions and templates, which every object that
+  // emits them repeats. Only the raw data moves: the relocations and the
+  // symbols of a section stay in its object. The key is the content alone, so
+  // that sections with the same bytes share one entry whatever they are.
+  if (ContentKeys) {
+    for (uint32_t I = 1; I <= Sections->size(); ++I) {
+      const object::coff_section &Header = Sections->header(I);
+      uint32_t Characteristics = Header.Characteristics;
+      if (!(Characteristics & COFF::IMAGE_SCN_LNK_COMDAT) ||
+          !(Characteristics & (COFF::IMAGE_SCN_CNT_CODE |
+                               COFF::IMAGE_SCN_CNT_INITIALIZED_DATA)) ||
+          (Characteristics &
+           (COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA | COFF::IMAGE_SCN_LNK_INFO |
+            COFF::IMAGE_SCN_LNK_REMOVE | COFF::IMAGE_SCN_LNK_NRELOC_OVFL)) ||
+          Header.SizeOfRawData < MinPackedSectionSize ||
+          Header.PointerToRawData == 0)
+        continue;
+      StringRef Name = Sections->name(I);
+      if (Name.starts_with(".debug") || Name.starts_with(".llvm") ||
+          Name == ".drectve")
+        continue;
+      auto Data = Sections->contents(I);
+      if (!Data || Data->size() != Header.SizeOfRawData)
+        continue;
+      SectionContent Content;
+      Content.Section = I;
+      Content.Size = Data->size();
+      Content.KeyId = ContentKeys->intern(hashKey(*Data));
+      Object.Contents.push_back(Content);
+    }
+  }
+
   // COMDAT .debug$S sections: the debug info of inline functions and
   // templates, repeated in every object that emits the function.
   std::vector<uint32_t> ComdatDebugS;
@@ -901,6 +954,7 @@ struct ExistingPack {
   std::vector<uint32_t> KeyIds;       // per logical record, NoIndex if unkeyed
   std::vector<uint32_t> SymbolKeyIds; // per own symbol
   std::vector<uint32_t> FunctionKeyIds; // per own function, NoIndex if unkeyed
+  std::vector<uint32_t> ContentKeyIds;  // per section content
 };
 } // namespace
 
@@ -1024,6 +1078,12 @@ struct FunctionEntry {
   uint32_t Function = 0;
 };
 
+/// A section content of the new pack, copied from its owner object.
+struct ContentEntry {
+  uint32_t Object = 0;
+  uint32_t Content = 0;
+};
+
 /// A file of the new pack, copied from its owner object.
 struct FileEntry {
   uint32_t Object = 0;
@@ -1081,6 +1141,8 @@ struct StageResult {
   uint64_t MapEntries = 0;
   uint64_t MapBytes = 0;
   uint64_t Functions = 0;
+  uint64_t Sections = 0;
+  uint64_t SectionBytes = 0;
   uint64_t FunctionBytes = 0;
 };
 } // namespace
@@ -1246,6 +1308,29 @@ static Expected<StageResult> stageObject(const InputObject &Object,
     Result.FunctionBytes += Function.Size;
   }
 
+  // Section contents moved to the pack: the section keeps a reference and its
+  // relocations, and the type stream lists the sections that hold one.
+  std::vector<uint32_t> PackedSections;
+  for (uint32_t S = 0; S != Object.ContentMapped.size(); ++S) {
+    uint32_t Ordinal = Object.ContentMapped[S];
+    if (Ordinal == NoIndex)
+      continue;
+    if (Ordinal == Selected)
+      return producerError("section selected without a pack ordinal");
+    const SectionContent &Content = Object.Contents[S];
+    SectionReplacement R;
+    R.SectionIndex = Content.Section;
+    R.Data = encodeSectionContentRef({0, Ordinal, Content.Size});
+    R.Spans.push_back({0, 0, Content.Size});
+    Replacements.push_back(std::move(R));
+    PackedSections.push_back(Content.Section);
+    ++Result.Sections;
+    Result.SectionBytes += Content.Size;
+  }
+  auto SectionRecords = encodeSectionList(PackedSections);
+  if (!SectionRecords)
+    return SectionRecords.takeError();
+
   // The directive that makes linkers without CodeView pack support fail with
   // an explicit error. It goes into the object's .drectve, before any trailing
   // NUL bytes; an object without one gets a new last section. Only one
@@ -1301,6 +1386,8 @@ static Expected<StageResult> stageObject(const InputObject &Object,
     appendLE<uint32_t>(Section, COFF::DEBUG_CVPACK_SECTION_MAGIC);
     Section.insert(Section.end(), ListRecord->begin(), ListRecord->end());
     Section.insert(Section.end(), OriginRecord->begin(), OriginRecord->end());
+    for (const auto &Record : *SectionRecords)
+      Section.insert(Section.end(), Record.begin(), Record.end());
     Section.insert(Section.end(), TypeBody.begin(), TypeBody.end());
     return Section;
   };
@@ -1403,13 +1490,15 @@ struct ProducerRun {
   std::vector<InputObject> Objects;
   std::vector<std::string> Errors;
   std::unique_ptr<KeyTable> TypeKeys, SymbolKeys, FunctionKeys, FileKeys;
+  std::unique_ptr<KeyTable> ContentKeys;
   uint16_t Machine = COFF::IMAGE_FILE_MACHINE_UNKNOWN;
 
   // The dedup set, and the objects containing each key.
   std::vector<ExistingPack> Existing;
   size_t DedupSetSize = 0;
   uint32_t KeyCount = 0, SymbolKeyCount = 0, FunctionKeyCount = 0;
-  SharedCounter TypeCount, SymbolCount, FunctionCount;
+  uint32_t ContentKeyCount = 0;
+  SharedCounter TypeCount, SymbolCount, FunctionCount, ContentCount;
 
   // The base, and how the inputs use it.
   std::optional<ExistingPack> Base;
@@ -1418,7 +1507,9 @@ struct ProducerRun {
   std::vector<uint8_t> BaseImportable;
   DenseMap<uint32_t, uint32_t> BaseSymbols;   // key -> symbol ordinal
   DenseMap<uint32_t, uint32_t> BaseFunctions; // key -> function ordinal
+  DenseMap<uint32_t, uint32_t> BaseContents;  // key -> content ordinal
   std::vector<std::atomic<uint8_t>> BaseTypeUsed, BaseFunctionUsed;
+  std::vector<std::atomic<uint8_t>> BaseContentUsed;
   uint64_t BaseBytes = 0, BaseUsedBytes = 0;
   // Base mode: bytes that a rebase would move out of the objects, less those
   // that the base moves.
@@ -1428,6 +1519,7 @@ struct ProducerRun {
   std::vector<PackEntry> Entries;
   std::vector<SymbolEntry> SymbolEntries;
   std::vector<FunctionEntry> FunctionEntries;
+  std::vector<ContentEntry> ContentEntries;
   std::vector<FileEntry> FileEntries;
   std::vector<uint32_t> FileOrdinal; // file key -> pack file ordinal
   bool NeedNewPack = false;
@@ -1440,6 +1532,7 @@ struct ProducerRun {
   std::atomic<uint64_t> InputBytes{0}, OutputBytes{0}, Fallbacks{0};
   std::atomic<uint64_t> MapEntries{0}, MapBytes{0};
   std::atomic<uint64_t> StagedFunctions{0}, StagedFunctionBytes{0};
+  std::atomic<uint64_t> StagedSections{0}, StagedSectionBytes{0};
 };
 
 /// The records of the new pack, copied from their owners, and the records
@@ -1448,8 +1541,12 @@ struct NewPackRecords {
   explicit NewPackRecords(const ProducerRun &Run)
       : Types(Run.Entries.size()), Symbols(Run.SymbolEntries.size()),
         Functions(Run.FunctionEntries.size()), Files(Run.FileEntries.size()),
-        TypesOwnedBy(Run.Objects.size()), SymbolsOwnedBy(Run.Objects.size()),
-        FunctionsOwnedBy(Run.Objects.size()), FilesOwnedBy(Run.Objects.size()) {
+        Contents(Run.ContentEntries.size()), TypesOwnedBy(Run.Objects.size()),
+        SymbolsOwnedBy(Run.Objects.size()),
+        FunctionsOwnedBy(Run.Objects.size()), FilesOwnedBy(Run.Objects.size()),
+        ContentsOwnedBy(Run.Objects.size()) {
+    for (uint32_t C = 0; C != Run.ContentEntries.size(); ++C)
+      ContentsOwnedBy[Run.ContentEntries[C].Object].push_back(C);
     for (uint32_t F = 0; F != Run.FunctionEntries.size(); ++F)
       FunctionsOwnedBy[Run.FunctionEntries[F].Object].push_back(F);
     for (uint32_t F = 0; F != Run.FileEntries.size(); ++F)
@@ -1464,10 +1561,12 @@ struct NewPackRecords {
   std::vector<std::vector<uint8_t>> Symbols;
   std::vector<std::vector<uint8_t>> Functions;
   std::vector<OwnedFile> Files;
+  std::vector<std::vector<uint8_t>> Contents;
   std::vector<std::vector<uint32_t>> TypesOwnedBy;
   std::vector<std::vector<uint32_t>> SymbolsOwnedBy;
   std::vector<std::vector<uint32_t>> FunctionsOwnedBy;
   std::vector<std::vector<uint32_t>> FilesOwnedBy;
+  std::vector<std::vector<uint32_t>> ContentsOwnedBy;
 };
 } // namespace
 
@@ -1487,12 +1586,14 @@ static void analyzeInputs(ProducerRun &Run, ArrayRef<StringRef> InputPaths) {
   Run.SymbolKeys = std::make_unique<KeyTable>();
   Run.FunctionKeys = std::make_unique<KeyTable>();
   Run.FileKeys = std::make_unique<KeyTable>();
+  Run.ContentKeys = std::make_unique<KeyTable>();
   parallelFor(0, Run.Objects.size(), [&](size_t I) {
     uint64_t Size = 0;
     sys::fs::file_size(Run.Objects[I].Path, Size);
     Run.Budget.acquire(Size);
     analyzeObject(Run.Objects[I], Run.Resolver, *Run.TypeKeys, *Run.SymbolKeys,
-                  *Run.FunctionKeys, *Run.FileKeys);
+                  *Run.FunctionKeys, *Run.FileKeys,
+                  Run.Options.PackSections ? Run.ContentKeys.get() : nullptr);
     Run.Budget.release(Size);
   });
 }
@@ -1662,6 +1763,15 @@ static Error loadExistingPack(ProducerRun &Run, const PackId &Id,
     }
   }
   applyPackIndex(*View, E, *Run.TypeKeys, *Run.SymbolKeys, *Run.FunctionKeys);
+  // The index does not hold the keys of the section contents yet: they are
+  // hashed on every run.
+  if (Run.Options.PackSections) {
+    ArrayRef<ArrayRef<uint8_t>> Contents = E.Pack->View.SectionContents;
+    E.ContentKeyIds.resize(Contents.size());
+    parallelFor(0, Contents.size(), [&](size_t C) {
+      E.ContentKeyIds[C] = Run.ContentKeys->intern(hashKey(Contents[C]));
+    });
+  }
   Run.phase("index applied");
   Run.Existing.push_back(std::move(E));
   return Error::success();
@@ -1687,11 +1797,13 @@ static Error finishKeys(ProducerRun &Run) {
   Run.KeyCount = Run.TypeKeys->size();
   Run.SymbolKeyCount = Run.SymbolKeys->size();
   Run.FunctionKeyCount = Run.FunctionKeys->size();
+  Run.ContentKeyCount = Run.ContentKeys->size();
   if (Run.KeyCount >= NoKey)
     return producerError("too many distinct type records");
   Run.TypeKeys.reset();
   Run.SymbolKeys.reset();
   Run.FunctionKeys.reset();
+  Run.ContentKeys.reset();
   return Error::success();
 }
 
@@ -1702,6 +1814,7 @@ static void countKeys(ProducerRun &Run) {
   Run.TypeCount.resize(Run.KeyCount);
   Run.SymbolCount.resize(Run.SymbolKeyCount);
   Run.FunctionCount.resize(Run.FunctionKeyCount);
+  Run.ContentCount.resize(Run.ContentKeyCount);
   parallelFor(0, Run.Objects.size(), [&](size_t O) {
     const InputObject &Object = Run.Objects[O];
     if (!Object.SkipReason.empty())
@@ -1713,6 +1826,8 @@ static void countKeys(ProducerRun &Run) {
       Run.SymbolCount.add(Symbol.KeyId);
     for (const FunctionDebug &Function : Object.Functions)
       Run.FunctionCount.add(Function.KeyId);
+    for (const SectionContent &Content : Object.Contents)
+      Run.ContentCount.add(Content.KeyId);
   });
 }
 
@@ -1734,6 +1849,9 @@ static void chooseBase(ProducerRun &Run) {
         if (E.FunctionKeyIds[F] != NoIndex &&
             Run.FunctionCount.present(E.FunctionKeyIds[F]))
           Covered += E.Pack->View.Functions[F].size();
+      for (size_t C = 0; C != E.ContentKeyIds.size(); ++C)
+        if (Run.ContentCount.present(E.ContentKeyIds[C]))
+          Covered += E.Pack->View.SectionContents[C].size();
       if (P == 0 || Covered > Best) {
         Best = Covered;
         BestIndex = P;
@@ -1789,6 +1907,12 @@ static void indexBase(ProducerRun &Run) {
     if (E.FunctionKeyIds[F] != NoIndex)
       Run.BaseFunctions.try_emplace(E.FunctionKeyIds[F], F);
   }
+  for (uint32_t C = 0; C != E.ContentKeyIds.size(); ++C) {
+    Run.BaseBytes += E.Pack->View.SectionContents[C].size();
+    Run.BaseContents.try_emplace(E.ContentKeyIds[C], C);
+  }
+  Run.BaseContentUsed =
+      std::vector<std::atomic<uint8_t>>(E.ContentKeyIds.size());
   Run.BaseTypeUsed = std::vector<std::atomic<uint8_t>>(E.KeyIds.size());
   Run.BaseFunctionUsed =
       std::vector<std::atomic<uint8_t>>(E.FunctionKeyIds.size());
@@ -1902,6 +2026,25 @@ static void selectObjectRecords(ProducerRun &Run, InputObject &Object) {
           1, std::memory_order_relaxed);
     }
   }
+  // The content of a section is packed when it is shared. Unlike records,
+  // the repeats within an object are packed too: they refer to one entry.
+  Object.ContentMapped.assign(Object.Contents.size(), NoIndex);
+  for (uint32_t S = 0; S != Object.Contents.size(); ++S) {
+    const SectionContent &Content = Object.Contents[S];
+    int64_t Moved = int64_t(Content.Size) - int64_t(SectionContentRefCost);
+    if (BaseMode && Run.ContentCount.shared(Content.KeyId))
+      Missing += Moved;
+    bool Worth = BaseMode ? Run.BaseContents.contains(Content.KeyId)
+                          : Run.ContentCount.shared(Content.KeyId);
+    if (!Worth)
+      continue;
+    Object.ContentMapped[S] = Selected;
+    if (BaseMode) {
+      Missing -= Moved;
+      Run.BaseContentUsed[Run.BaseContents.lookup(Content.KeyId)].store(
+          1, std::memory_order_relaxed);
+    }
+  }
   Run.MissingBytes += Missing;
 }
 
@@ -1924,6 +2067,9 @@ static std::string checkBaseFit(ProducerRun &Run) {
   for (size_t F = 0; F != Run.BaseFunctionUsed.size(); ++F)
     if (Run.BaseFunctionUsed[F].load(std::memory_order_relaxed))
       Run.BaseUsedBytes += E.Pack->View.Functions[F].size();
+  for (size_t C = 0; C != Run.BaseContentUsed.size(); ++C)
+    if (Run.BaseContentUsed[C].load(std::memory_order_relaxed))
+      Run.BaseUsedBytes += E.Pack->View.SectionContents[C].size();
   uint64_t BaseBytes = Run.BaseBytes, BaseUsedBytes = Run.BaseUsedBytes;
   int64_t Missing = std::max<int64_t>(Run.MissingBytes.load(), 0);
   auto percent = [&](uint64_t N) {
@@ -1969,6 +2115,10 @@ static void assignBaseIndices(ProducerRun &Run) {
       if (Object.FunctionMapped[F] == Selected)
         Object.FunctionMapped[F] =
             Run.BaseFunctions.lookup(Object.Functions[F].KeyId);
+    for (uint32_t S = 0; S != Object.ContentMapped.size(); ++S)
+      if (Object.ContentMapped[S] == Selected)
+        Object.ContentMapped[S] =
+            Run.BaseContents.lookup(Object.Contents[S].KeyId);
   }
 }
 
@@ -1979,6 +2129,7 @@ static void assignNewPackIndices(ProducerRun &Run) {
   std::vector<uint32_t> PackIndex(Run.KeyCount, 0);
   std::vector<uint32_t> SymbolOrdinal(Run.SymbolKeyCount, NoIndex);
   std::vector<uint32_t> FunctionOrdinal(Run.FunctionKeyCount, NoIndex);
+  std::vector<uint32_t> ContentOrdinal(Run.ContentKeyCount, NoIndex);
   for (uint32_t O = 0; O != Run.Objects.size(); ++O) {
     InputObject &Object = Run.Objects[O];
     if (!Object.packable()) {
@@ -2014,7 +2165,18 @@ static void assignNewPackIndices(ProducerRun &Run) {
     // Functions, with the files they use.
     if (!AnyMapped) {
       Object.FunctionMapped = {};
+      Object.ContentMapped = {};
       continue;
+    }
+    for (uint32_t S = 0; S != Object.ContentMapped.size(); ++S) {
+      if (Object.ContentMapped[S] != Selected)
+        continue;
+      uint32_t &Ordinal = ContentOrdinal[Object.Contents[S].KeyId];
+      if (Ordinal == NoIndex) {
+        Ordinal = Run.ContentEntries.size();
+        Run.ContentEntries.push_back({O, S});
+      }
+      Object.ContentMapped[S] = Ordinal;
     }
     for (uint32_t F = 0; F != Object.FunctionMapped.size(); ++F) {
       if (Object.FunctionMapped[F] != Selected)
@@ -2066,6 +2228,11 @@ static Error copyOwnedRecords(ProducerRun &Run, size_t O,
     Records.Symbols[S] = remapRecord(
         View.section(Subsection.Section).slice(Record.Offset, Record.Size),
         true, Owner.Mapped);
+  }
+  for (uint32_t C : Records.ContentsOwnedBy[O]) {
+    ArrayRef<uint8_t> Data =
+        View.section(Owner.Contents[Run.ContentEntries[C].Content].Section);
+    Records.Contents[C].assign(Data.begin(), Data.end());
   }
   if (Records.FunctionsOwnedBy[O].empty() && Records.FilesOwnedBy[O].empty())
     return Error::success();
@@ -2127,7 +2294,8 @@ static Error writeNewPack(ProducerRun &Run) {
   NewPackRecords Records(Run);
   parallelFor(0, Run.Objects.size(), [&](size_t O) {
     if (Records.TypesOwnedBy[O].empty() && Records.SymbolsOwnedBy[O].empty() &&
-        Records.FunctionsOwnedBy[O].empty() && Records.FilesOwnedBy[O].empty())
+        Records.FunctionsOwnedBy[O].empty() &&
+        Records.FilesOwnedBy[O].empty() && Records.ContentsOwnedBy[O].empty())
       return;
     const InputObject &Owner = Run.Objects[O];
     Run.Budget.acquire(Owner.Size);
@@ -2150,6 +2318,8 @@ static Error writeNewPack(ProducerRun &Run) {
     Contents.Files.push_back({File.Name, File.ChecksumKind, File.Checksum});
   for (const auto &Function : Records.Functions)
     Contents.Functions.push_back(Function);
+  for (const auto &Content : Records.Contents)
+    Contents.SectionContents.push_back(Content);
   auto Written = writePackFile(Contents);
   if (!Written)
     return Written.takeError();
@@ -2215,6 +2385,8 @@ static void stageOneObject(ProducerRun &Run, size_t O) {
       Run.MapBytes += Staged->MapBytes;
       Run.StagedFunctions += Staged->Functions;
       Run.StagedFunctionBytes += Staged->FunctionBytes;
+      Run.StagedSections += Staged->Sections;
+      Run.StagedSectionBytes += Staged->SectionBytes;
     } else {
       Run.Errors[O] = toString(Staged.takeError());
       ++Run.Fallbacks;
@@ -2356,7 +2528,9 @@ static void logSummary(const ProducerRun &Run) {
       << " type-map entries in " << Run.MapBytes << " bytes; "
       << Run.StagedFunctions << " function debug sections ("
       << Run.StagedFunctionBytes << " bytes) moved to "
-      << Run.FunctionEntries.size() << " pack functions";
+      << Run.FunctionEntries.size() << " pack functions; " << Run.StagedSections
+      << " sections (" << Run.StagedSectionBytes << " bytes) moved to "
+      << Run.ContentEntries.size() << " pack section contents";
 }
 
 static Error runProducer(const PackOptions &Options,

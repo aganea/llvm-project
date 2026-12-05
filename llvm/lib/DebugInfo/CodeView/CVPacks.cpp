@@ -555,6 +555,93 @@ void llvm::codeview::cvpack::encodePackFunctions(
   }
 }
 
+std::optional<SectionContentRef>
+llvm::codeview::cvpack::decodeSectionContentRef(ArrayRef<uint8_t> SectionData) {
+  if (SectionData.size() != SectionContentRefSize)
+    return std::nullopt;
+  return SectionContentRef{read32le(SectionData.data()),
+                           read32le(SectionData.data() + 4),
+                           read32le(SectionData.data() + 8)};
+}
+
+std::vector<uint8_t>
+llvm::codeview::cvpack::encodeSectionContentRef(const SectionContentRef &Ref) {
+  std::vector<uint8_t> Data;
+  appendLE<uint32_t>(Data, Ref.Slot);
+  appendLE<uint32_t>(Data, Ref.Ordinal);
+  appendLE<uint32_t>(Data, Ref.OriginalSize);
+  return Data;
+}
+
+Expected<std::vector<uint32_t>>
+llvm::codeview::cvpack::decodeSectionList(ArrayRef<CVType> Records) {
+  std::vector<uint32_t> Sections;
+  for (CVType Record : Records) {
+    auto Body = getRecordBody(Record, TypeLeafKind::LF_CVPACK_SECTIONS);
+    if (!Body)
+      return Body.takeError();
+    if (Body->empty() || Body->size() % 4 != 0)
+      return malformedRecord("invalid CodeView pack section list");
+    for (size_t Offset = 0; Offset != Body->size(); Offset += 4) {
+      uint32_t Section = read32le(Body->data() + Offset);
+      if (Section == 0 || (!Sections.empty() && Section <= Sections.back()))
+        return malformedRecord("CodeView pack section list is unordered");
+      Sections.push_back(Section);
+    }
+  }
+  return Sections;
+}
+
+Expected<std::vector<std::vector<uint8_t>>>
+llvm::codeview::cvpack::encodeSectionList(ArrayRef<uint32_t> Sections) {
+  std::vector<std::vector<uint8_t>> Records;
+  const size_t PerRecord = MaxMapBodySize / 4;
+  for (size_t First = 0; First < Sections.size(); First += PerRecord) {
+    std::vector<uint8_t> Body;
+    for (uint32_t Section :
+         Sections.slice(First, std::min(PerRecord, Sections.size() - First)))
+      appendLE<uint32_t>(Body, Section);
+    auto Record = makeRecord(TypeLeafKind::LF_CVPACK_SECTIONS, Body);
+    if (!Record)
+      return Record.takeError();
+    Records.push_back(std::move(*Record));
+  }
+  return Records;
+}
+
+Expected<std::vector<ArrayRef<uint8_t>>>
+llvm::codeview::cvpack::decodePackSectionContents(ArrayRef<uint8_t> Section) {
+  if (Section.size() < 4)
+    return malformedRecord("truncated CodeView pack section contents");
+  uint32_t Count = read32le(Section.data());
+  if (Count > (Section.size() - 4) / 4)
+    return malformedRecord("truncated CodeView pack section contents");
+  std::vector<ArrayRef<uint8_t>> Contents;
+  Contents.reserve(Count);
+  size_t Pos = 4 + size_t(Count) * 4;
+  for (uint32_t I = 0; I != Count; ++I) {
+    uint32_t Size = read32le(Section.data() + 4 + size_t(I) * 4);
+    if (Size > Section.size() - Pos)
+      return malformedRecord("truncated CodeView pack section contents");
+    Contents.push_back(Section.slice(Pos, Size));
+    Pos = std::min((Pos + Size + 3) & ~size_t(3), Section.size());
+  }
+  if (Pos != Section.size())
+    return malformedRecord("trailing data in CodeView pack section contents");
+  return Contents;
+}
+
+void llvm::codeview::cvpack::encodePackSectionContents(
+    ArrayRef<ArrayRef<uint8_t>> Contents, std::vector<uint8_t> &Out) {
+  appendLE<uint32_t>(Out, Contents.size());
+  for (ArrayRef<uint8_t> Entry : Contents)
+    appendLE<uint32_t>(Out, Entry.size());
+  for (ArrayRef<uint8_t> Entry : Contents) {
+    appendBytes(Out, Entry);
+    appendAlignedZeros(Out);
+  }
+}
+
 bool llvm::codeview::cvpack::isPackedTypeStream(ArrayRef<uint8_t> Section) {
   if (Section.size() < 8)
     return false;

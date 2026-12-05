@@ -190,6 +190,63 @@ reference the string table: `S_FILESTATIC` and `S_DEFRANGE` are not packed.
 The producer also keeps a section whose inline sites would not be restored to
 the same bytes, such as annotations that are not minimally encoded.
 
+## Section contents (prototype)
+
+This part is a prototype: record value `0x1703` and the `.cvpdata` section are
+not part of format version 1 as described above, and nothing checks the
+version yet.
+
+Objects also repeat the content of their other COMDAT sections: the code of
+inline functions and templates, their unwind data, string literals. A pack can
+hold the raw data of such sections, in a fourth COFF section named `.cvpdata`:
+
+```text
+u32 count
+u32 size[count]
+byte data[...]    // each entry padded with zeros to 4 bytes
+```
+
+The sizes come first, so that a reader finds one entry without touching the
+others. An entry is nothing but bytes: it is identified by its content, and
+sections with the same bytes share one entry whatever their names, symbols or
+relocations.
+
+A packed object replaces the raw data of such a section with 12 bytes:
+
+```text
+u32 slot           // 0
+u32 ordinal        // entry in the pack's .cvpdata
+u32 original_size  // size of the original raw data
+```
+
+Nothing in a section says that it holds a reference. The object lists those
+sections in `LF_CVPACK_SECTIONS` records (`0x1703`), which follow the origin
+record and precede the map records. Their body is the one-based section
+indices as `u32`, in increasing order; a long list continues in the next
+record.
+
+As for function debug info, everything else about the section is kept: its
+header but for the raw-data size, its relocations at their original offsets,
+and its COFF symbols, including the section definition's length and checksum.
+Restoring copies the entry back; it needs no origin edit.
+
+The producer moves a section when it is a COMDAT section with code or
+initialized data, is not a debug section, holds at least 32 bytes (a reference
+and its list entry cost 16), and its content is in the base or, on a rebase,
+occurs at least twice in the inputs. `llvm-cvpack --no-sections` keeps the
+previous behavior.
+
+LLD reads the list when it reads the object, before it creates the section
+chunks. The chunk of a listed section gets the size and the content of the
+pack entry. The pack is mapped, not copied, so only the entries of the
+sections that the link keeps are read from disk. A consequence: **a link of
+such objects needs the pack with or without `/DEBUG`**, where debug-info-only
+packing needed it only to write a PDB.
+
+Not done yet: the key index does not hold the keys of the section contents, so
+the producer hashes the `.cvpdata` of an existing pack on every run; and
+`obj2yaml` does not know `LF_CVPACK_SECTIONS`.
+
 ## Origin record
 
 `LF_CVPACK_ORIGIN` records the information needed to restore a rewritten

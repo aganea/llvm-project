@@ -241,6 +241,26 @@ public:
       cvPackFunctionDebug;
   std::vector<uint8_t> cvPackFunctionStorage;
 
+  // PROTOTYPE. The sections of a packed object whose content is in its pack,
+  // by section number: a copy of each header with the size of the content, and
+  // the content, which is the pack's mapping. The chunk of such a section
+  // points to the copy, so that it has the size of what it links.
+  std::vector<uint32_t> cvPackSectionNumbers;
+  std::vector<llvm::object::coff_section> cvPackSectionHeaders;
+  std::vector<ArrayRef<uint8_t>> cvPackSectionContents;
+
+  // If header is one of cvPackSectionHeaders, its index there.
+  std::optional<size_t> cvPackSectionIndex(const coff_section *header) const {
+    if (LLVM_LIKELY(cvPackSectionHeaders.empty()))
+      return std::nullopt;
+    uintptr_t first = reinterpret_cast<uintptr_t>(cvPackSectionHeaders.data());
+    uintptr_t p = reinterpret_cast<uintptr_t>(header);
+    if (p < first ||
+        p >= first + cvPackSectionHeaders.size() * sizeof(coff_section))
+      return std::nullopt;
+    return (p - first) / sizeof(coff_section);
+  }
+
   std::optional<std::pair<StringRef, uint32_t>>
   getVariableLocation(StringRef var);
 
@@ -255,6 +275,7 @@ private:
 
   void enqueuePdbFile(StringRef path, ObjFile *fromFile);
 
+  void readCVPackSections();
   void initializeChunks();
   void initializeSymbols();
   void initializeFlags();

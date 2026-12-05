@@ -142,6 +142,10 @@ MODULE_PASS("pgo-instr-gen", PGOInstrumentationGen())
 MODULE_PASS("pgo-instr-use", PGOInstrumentationUse())
 MODULE_PASS("pre-isel-intrinsic-lowering", PreISelIntrinsicLoweringPass(*TM))
 MODULE_PASS("print", PrintModulePass(errs()))
+MODULE_PASS("print<function-digest>", FunctionDigestPrinterPass(errs()))
+MODULE_PASS("print<function-digest-codegen>",
+            FunctionDigestPrinterPass(errs(),
+                                      FunctionDigestKind::BeforeCodeGen))
 MODULE_PASS("print-callgraph", CallGraphPrinterPass(errs()))
 MODULE_PASS("print-callgraph-sccs", CallGraphSCCsPrinterPass(errs()))
 MODULE_PASS("print-lcg", LazyCallGraphPrinterPass(errs()))

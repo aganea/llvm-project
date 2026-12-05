@@ -192,13 +192,18 @@ Error lld::coff::expandPackedTypeStream(ArrayRef<uint8_t> stream,
       sawOrigin = true;
       continue;
     }
+    // The sections whose content is in the pack were read with the object.
+    if (it->kind() == TypeLeafKind::LF_CVPACK_SECTIONS && mapRecords.empty() &&
+        !sawInline)
+      continue;
     if (it->kind() == TypeLeafKind::LF_CVPACK_MAP && !sawInline) {
       mapRecords.push_back(*it);
       continue;
     }
     if (it->kind() == TypeLeafKind::LF_CVPACK_LIST ||
         it->kind() == TypeLeafKind::LF_CVPACK_ORIGIN ||
-        it->kind() == TypeLeafKind::LF_CVPACK_MAP)
+        it->kind() == TypeLeafKind::LF_CVPACK_MAP ||
+        it->kind() == TypeLeafKind::LF_CVPACK_SECTIONS)
       return packError(
           "misplaced or duplicate CodeView pack bookkeeping record");
     sawInline = true;

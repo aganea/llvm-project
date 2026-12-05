@@ -140,6 +140,39 @@ decodePackFunctions(ArrayRef<uint8_t> Body);
 LLVM_ABI void encodePackFunctions(ArrayRef<ArrayRef<uint8_t>> Functions,
                                   std::vector<uint8_t> &Out);
 
+/// PROTOTYPE. The raw data of a COMDAT section whose content moved to a pack:
+/// entry Ordinal of the section contents of the object's pack. Slot is
+/// reserved, as in FunctionRef. Nothing in the section says that it holds a
+/// reference: the object's LF_CVPACK_SECTIONS records list those sections.
+struct SectionContentRef {
+  uint32_t Slot = 0;
+  uint32_t Ordinal = 0;
+  uint32_t OriginalSize = 0;
+};
+inline constexpr size_t SectionContentRefSize = 12;
+
+LLVM_ABI std::optional<SectionContentRef>
+decodeSectionContentRef(ArrayRef<uint8_t> SectionData);
+LLVM_ABI std::vector<uint8_t>
+encodeSectionContentRef(const SectionContentRef &Ref);
+
+/// LF_CVPACK_SECTIONS: the one-based indices, in increasing order, of the
+/// sections of a packed object that hold a SectionContentRef. The records
+/// follow the origin record.
+LLVM_ABI Expected<std::vector<uint32_t>>
+decodeSectionList(ArrayRef<CVType> Records);
+LLVM_ABI Expected<std::vector<std::vector<uint8_t>>>
+encodeSectionList(ArrayRef<uint32_t> Sections);
+
+/// The section of a pack that holds section contents: a count, the size of
+/// each entry, then the entries, each padded with zeros to 4 bytes. The sizes
+/// come first so that a reader finds an entry without touching the others.
+inline constexpr StringLiteral PackContentsSectionName = ".cvpdata";
+LLVM_ABI Expected<std::vector<ArrayRef<uint8_t>>>
+decodePackSectionContents(ArrayRef<uint8_t> Section);
+LLVM_ABI void encodePackSectionContents(ArrayRef<ArrayRef<uint8_t>> Contents,
+                                        std::vector<uint8_t> &Out);
+
 /// One range of a type or symbol map. Slot is reserved for objects that refer
 /// to several packs, and must be 0 in format version 1.
 struct RangeMapEntry {
