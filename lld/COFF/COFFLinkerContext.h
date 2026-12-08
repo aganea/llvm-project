@@ -19,6 +19,7 @@
 #include "Writer.h"
 #include "lld/Common/CommonLinkerContext.h"
 #include "lld/Common/Timer.h"
+#include <mutex>
 
 namespace lld::coff {
 
@@ -131,6 +132,8 @@ public:
   llvm::BumpPtrAllocator globalSymbolAlloc; // Copies of global symbols.
   llvm::BumpPtrAllocator typeTableAlloc;    // TypeMerger, /debug:noghash.
   llvm::BumpPtrAllocator relocAlloc;        // Sorted or rewritten relocs.
+  // Guards relocAlloc while debug info is merged in parallel.
+  std::mutex relocAllocMutex;
 
   // The peak memory of the process before this link, in KiB. /summary
   // subtracts it from the final peak to estimate what this link allocated.

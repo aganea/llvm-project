@@ -524,9 +524,14 @@ void SectionChunk::sortRelocations() {
   if (llvm::is_sorted(getRelocs(), cmpByVa))
     return;
   warn("some relocations in " + file->getName() + " are not sorted");
-  MutableArrayRef<coff_relocation> newRelocs(
-      file->symtab.ctx.relocAlloc.Allocate<coff_relocation>(relocsSize),
-      relocsSize);
+  COFFLinkerContext &ctx = file->symtab.ctx;
+  coff_relocation *mem;
+  {
+    // The debug info of objects is merged in parallel.
+    std::lock_guard<std::mutex> lock(ctx.relocAllocMutex);
+    mem = ctx.relocAlloc.Allocate<coff_relocation>(relocsSize);
+  }
+  MutableArrayRef<coff_relocation> newRelocs(mem, relocsSize);
   memcpy(newRelocs.data(), relocsData, relocsSize * sizeof(coff_relocation));
   llvm::sort(newRelocs, cmpByVa);
   setRelocs(newRelocs);
