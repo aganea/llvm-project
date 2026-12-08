@@ -30,6 +30,7 @@
 #include "llvm/Support/Parallel.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/TimeProfiler.h"
+#include <cmath>
 
 using namespace llvm;
 using namespace llvm::codeview;
@@ -921,6 +922,8 @@ namespace {
 /// 1. concurrent insertions
 /// 2. concurrent reads
 /// It does not support lookup, deletion, or rehashing. It uses linear probing.
+/// Since it cannot grow, insertions fail once the table is too full, and the
+/// caller must then start over with a bigger table.
 ///
 /// The paper describes storing a key-value pair in two machine words.
 /// Generally, the values stored in this map are type indices, and we can use
@@ -937,19 +940,40 @@ struct GHashTable {
   GHashCell *table = nullptr;
   uint32_t tableSize = 0;
 
+  /// Insertions fail once more than this many cells are used.
+  uint32_t fillLimit = 0;
+  /// The number of cells in use. Inserting threads add to it in batches.
+  std::atomic<uint32_t> numFilled = 0;
+  /// Set when an insertion failed or fillLimit was exceeded.
+  std::atomic<bool> full = false;
+
   GHashTable() = default;
   ~GHashTable();
 
-  /// Initialize the table with the given size. Because the table cannot be
-  /// resized, the initial size of the table must be large enough to contain all
-  /// inputs, or insertion may not be able to find an empty cell.
-  void init(uint32_t newTableSize);
+  /// Initialize the table with the given size, discarding any previous
+  /// contents. Insertions fail once more than newFillLimit cells are used.
+  void init(uint32_t newTableSize, uint32_t newFillLimit);
+
+  static constexpr uint32_t failed = UINT32_MAX;
 
   /// Insert the cell with the given ghash into the table. Return the insertion
-  /// position in the table. It is safe for the caller to store the insertion
-  /// position because the table cannot be resized.
+  /// position in the table, or `failed` if no empty cell was found. It is safe
+  /// for the caller to store the insertion position because the table cannot
+  /// be resized. Increment `numClaimed` if the cell was empty.
   uint32_t insert(COFFLinkerContext &ctx, GloballyHashedType ghash,
-                  GHashCell newCell);
+                  GHashCell newCell, uint32_t &numClaimed);
+
+  /// Add the cells that a thread claimed since its last call to numFilled.
+  /// Return true if insertions must stop because the table is too full.
+  bool addFilled(uint32_t &numClaimed) {
+    if (numClaimed &&
+        numFilled.fetch_add(numClaimed, std::memory_order_relaxed) +
+                numClaimed >
+            fillLimit)
+      full.store(true, std::memory_order_relaxed);
+    numClaimed = 0;
+    return full.load(std::memory_order_relaxed);
+  }
 };
 
 /// A ghash table cell for deduplicating types from TpiSources.
@@ -1013,16 +1037,21 @@ struct GHashState {
 };
 } // namespace lld::coff
 
-GHashTable::~GHashTable() { delete[] table; }
+GHashTable::~GHashTable() { free(table); }
 
-void GHashTable::init(uint32_t newTableSize) {
-  table = new GHashCell[newTableSize];
-  memset(table, 0, newTableSize * sizeof(GHashCell));
+void GHashTable::init(uint32_t newTableSize, uint32_t newFillLimit) {
+  // The empty cell is all zeros, so get memory that is already zeroed.
+  free(table);
+  table =
+      static_cast<GHashCell *>(safe_calloc(newTableSize, sizeof(GHashCell)));
   tableSize = newTableSize;
+  fillLimit = newFillLimit;
+  numFilled = 0;
+  full = false;
 }
 
 uint32_t GHashTable::insert(COFFLinkerContext &ctx, GloballyHashedType ghash,
-                            GHashCell newCell) {
+                            GHashCell newCell, uint32_t &numClaimed) {
   assert(!newCell.isEmpty() && "cannot insert empty cell value");
 
   // FIXME: The low bytes of SHA1 have low entropy for short records, which
@@ -1049,8 +1078,10 @@ uint32_t GHashTable::insert(COFFLinkerContext &ctx, GloballyHashedType ghash,
         return idx;
       // Either the cell is empty, or our value is higher priority. Try to
       // compare and swap. If it succeeds, we are done.
-      if (cellPtr->compare_exchange_weak(oldCell, newCell))
+      if (cellPtr->compare_exchange_weak(oldCell, newCell)) {
+        numClaimed += oldCell.isEmpty();
         return idx;
+      }
       // If the CAS failed, check this cell again.
     }
 
@@ -1058,13 +1089,69 @@ uint32_t GHashTable::insert(COFFLinkerContext &ctx, GloballyHashedType ghash,
     ++idx;
     idx = idx == tableSize ? 0 : idx;
     if (idx == startIdx) {
-      // If this becomes an issue, we could mark failure and rehash from the
-      // beginning with a bigger table. There is no difference between rehashing
-      // internally and starting over.
-      report_fatal_error("ghash table is full");
+      // The caller starts over with a bigger table. There is no difference
+      // between rehashing internally and starting over.
+      full.store(true, std::memory_order_relaxed);
+      return failed;
     }
   }
   llvm_unreachable("left infloop");
+}
+
+/// Estimate the number of distinct ghashes in the given sources with
+/// HyperLogLog (Flajolet et al., "HyperLogLog: the analysis of a near-optimal
+/// cardinality estimation algorithm", 2007). With 2^14 registers, the standard
+/// error is 0.8%.
+static size_t estimateDistinctGHashes(ArrayRef<TpiSource *> sources) {
+  llvm::TimeTraceScope timeScope("Estimate distinct GHASHes");
+  constexpr unsigned precision = 14;
+  constexpr size_t numRegisters = size_t(1) << precision;
+  using Registers = std::array<uint8_t, numRegisters>;
+
+  // Each task fills its own registers. Tasks take the next source from a
+  // shared counter, so that a few large sources don't unbalance them.
+  size_t numTasks = std::min<size_t>(sources.size(),
+                                     parallel::strategy.compute_thread_count());
+  std::vector<Registers> taskRegisters(numTasks);
+  std::atomic<size_t> nextSource = 0;
+  parallelFor(0, numTasks, [&](size_t task) {
+    Registers &regs = taskRegisters[task];
+    for (size_t i; (i = nextSource.fetch_add(1, std::memory_order_relaxed)) <
+                   sources.size();) {
+      for (GloballyHashedType ghash : sources[i]->ghashes) {
+        // Mix the bits with MurmurHash3's finalizer, as ghash.Hash need not
+        // be uniform in all bits. The first bits select a register, which
+        // keeps the highest rank of the first set bit among the others.
+        uint64_t h;
+        memcpy(&h, ghash.Hash.data(), sizeof(h));
+        h = (h ^ (h >> 33)) * 0xff51afd7ed558ccdULL;
+        h = (h ^ (h >> 33)) * 0xc4ceb9fe1a85ec53ULL;
+        h ^= h >> 33;
+        uint8_t &reg = regs[h >> (64 - precision)];
+        uint8_t rank = llvm::countl_zero((h << precision) |
+                                         (uint64_t(1) << (precision - 1))) +
+                       1;
+        reg = std::max(reg, rank);
+      }
+    }
+  });
+
+  Registers merged{};
+  for (const Registers &regs : taskRegisters)
+    for (size_t j = 0; j < numRegisters; ++j)
+      merged[j] = std::max(merged[j], regs[j]);
+  double sum = 0;
+  size_t numZero = 0;
+  for (uint8_t reg : merged) {
+    sum += std::ldexp(1.0, -reg);
+    numZero += reg == 0;
+  }
+  double m = numRegisters;
+  double estimate = 0.7213 / (1 + 1.079 / m) * m * m / sum;
+  // For small counts, counting the empty registers is more accurate.
+  if (estimate <= 2.5 * m && numZero)
+    estimate = m * std::log(m / numZero);
+  return static_cast<size_t>(estimate);
 }
 
 TypeMerger::TypeMerger(COFFLinkerContext &c, llvm::BumpPtrAllocator &alloc)
@@ -1088,47 +1175,82 @@ void TypeMerger::mergeTypesWithGHash() {
   ScopedTimer t2(ctx.mergeGHashTimer);
   GHashState ghashState;
 
-  // Estimate the size of hash table needed to deduplicate ghashes. This *must*
-  // be larger than the number of unique types, or hash table insertion may not
-  // be able to find a vacant slot. Summing the input types guarantees this, but
-  // it is a gross overestimate. The table size could be reduced to save memory,
-  // but it would require implementing rehashing, and this table is generally
-  // small compared to total memory usage, at eight bytes per input type record,
-  // and most input type records are larger than eight bytes.
-  size_t tableSize = 0;
+  // The hash table cannot grow, so it must have a cell for each unique type.
+  // The number of input type records is a safe upper bound, but most input
+  // records are duplicates (95% in a link of 5,800 objects), so size the
+  // table from an estimate of the number of unique types instead. If the table
+  // turns out too small, start over with the upper bound.
+  size_t maxTableSize = 0;
   for (TpiSource *source : ctx.tpiSourceList)
-    tableSize += source->ghashes.size();
+    maxTableSize += source->ghashes.size();
 
   // Cap the table size so that we can use 32-bit cell indices. Type indices are
   // also 32-bit, so this is an inherent PDB file format limit anyway.
-  tableSize =
-      std::min(size_t(INT32_MAX) - TypeIndex::FirstNonSimpleIndex, tableSize);
-  ghashState.table.init(static_cast<uint32_t>(tableSize));
-  ctx.ghashTableBytes = uint64_t(tableSize) * sizeof(GHashCell);
+  maxTableSize = std::min(size_t(INT32_MAX) - TypeIndex::FirstNonSimpleIndex,
+                          maxTableSize);
 
-  // Insert ghashes in parallel. During concurrent insertion, we cannot observe
-  // the contents of the hash table cell, but we can remember the insertion
-  // position. Because the table does not rehash, the position will not change
-  // under insertion. After insertion is done, the value of the cell can be read
-  // to retrieve the final PDB type index.
-  parallelFor(0, ctx.tpiSourceList.size(), [&](size_t tpiSrcIdx) {
-    TpiSource *source = ctx.tpiSourceList[tpiSrcIdx];
-    source->indexMapStorage.resize(source->ghashes.size());
-    for (uint32_t i = 0, e = source->ghashes.size(); i < e; i++) {
-      if (source->shouldOmitFromPdb(i)) {
-        source->indexMapStorage[i] = TypeIndex(SimpleTypeKind::NotTranslated);
-        continue;
+  // Aim for a load factor of about 50%, which keeps probe sequences short.
+  size_t tableSize = ctx.config.ghashTableSize;
+  if (!tableSize)
+    tableSize =
+        std::max<size_t>(2 * estimateDistinctGHashes(ctx.tpiSourceList), 1);
+  tableSize = std::min(tableSize, maxTableSize);
+
+  while (true) {
+    // Insertions slow down as the table fills up, so give up on a table that
+    // may be too small once it is 85% full.
+    uint32_t fillLimit =
+        tableSize == maxTableSize
+            ? tableSize
+            : static_cast<uint32_t>(uint64_t(tableSize) * 85 / 100);
+    GHashTable &table = ghashState.table;
+    table.init(static_cast<uint32_t>(tableSize), fillLimit);
+    ctx.ghashTableBytes = uint64_t(tableSize) * sizeof(GHashCell);
+
+    // Insert ghashes in parallel. During concurrent insertion, we cannot
+    // observe the contents of the hash table cell, but we can remember the
+    // insertion position. Because the table does not rehash, the position will
+    // not change under insertion. After insertion is done, the value of the
+    // cell can be read to retrieve the final PDB type index.
+    parallelFor(0, ctx.tpiSourceList.size(), [&](size_t tpiSrcIdx) {
+      if (table.full.load(std::memory_order_relaxed))
+        return;
+      TpiSource *source = ctx.tpiSourceList[tpiSrcIdx];
+      source->indexMapStorage.resize(source->ghashes.size());
+      uint32_t numClaimed = 0;
+      for (uint32_t i = 0, e = source->ghashes.size(); i < e; i++) {
+        // Periodically count the cells claimed, and stop if the table is full.
+        if ((i & 4095) == 4095 && table.addFilled(numClaimed))
+          return;
+        if (source->shouldOmitFromPdb(i)) {
+          source->indexMapStorage[i] = TypeIndex(SimpleTypeKind::NotTranslated);
+          continue;
+        }
+        GloballyHashedType ghash = source->ghashes[i];
+        bool isItem = source->isItemIndex.test(i);
+        uint32_t cellIdx = table.insert(
+            ctx, ghash, GHashCell(isItem, tpiSrcIdx, i), numClaimed);
+        if (cellIdx == GHashTable::failed)
+          return;
+
+        // Store the ghash cell index as a type index in indexMapStorage. Later
+        // we will replace it with the PDB type index.
+        source->indexMapStorage[i] = TypeIndex::fromArrayIndex(cellIdx);
       }
-      GloballyHashedType ghash = source->ghashes[i];
-      bool isItem = source->isItemIndex.test(i);
-      uint32_t cellIdx =
-          ghashState.table.insert(ctx, ghash, GHashCell(isItem, tpiSrcIdx, i));
+      table.addFilled(numClaimed);
+    });
 
-      // Store the ghash cell index as a type index in indexMapStorage. Later
-      // we will replace it with the PDB type index.
-      source->indexMapStorage[i] = TypeIndex::fromArrayIndex(cellIdx);
-    }
-  });
+    if (!table.full)
+      break;
+    if (tableSize == maxTableSize)
+      report_fatal_error("ghash table is full");
+    // The output does not depend on the table size: for each ghash, the cell
+    // with the highest priority wins regardless of where it is stored.
+    Log(ctx) << "ghash table of " << tableSize
+             << " cells is too small, retrying with " << maxTableSize
+             << " cells";
+    tableSize = maxTableSize;
+  }
 
   // Collect all non-empty cells and sort them. This will implicitly assign
   // destination type indices, and partition the entries into type records and
@@ -1140,6 +1262,7 @@ void TypeMerger::mergeTypesWithGHash() {
   //   - source 0, type 1...
   //   - source 1, type 0...
   std::vector<GHashCell> entries;
+  entries.reserve(ghashState.table.numFilled);
   for (const GHashCell &cell : ArrayRef(ghashState.table.table, tableSize)) {
     if (!cell.isEmpty())
       entries.push_back(cell);
