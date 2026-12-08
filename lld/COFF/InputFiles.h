@@ -153,6 +153,16 @@ public:
   void parseLazy();
   MachineTypes getMachineType() const override;
   ArrayRef<Chunk *> getChunks() { return chunks; }
+
+  // Heap memory of the chunk and symbol lists, for /summary.
+  size_t getListsMemorySize() const {
+    size_t n = chunks.capacity() + symbols.capacity() + sparseChunks.capacity();
+    for (const std::vector<SectionChunk *> *v :
+         {&resourceChunks, &debugChunks, &sxDataChunks, &guardFidChunks,
+          &guardIATChunks, &guardLJmpChunks, &guardEHContChunks, &hybmpChunks})
+      n += v->capacity();
+    return n * sizeof(void *);
+  }
   ArrayRef<SectionChunk *> getDebugChunks() { return debugChunks; }
   ArrayRef<SectionChunk *> getSXDataChunks() { return sxDataChunks; }
   ArrayRef<SectionChunk *> getGuardFidChunks() { return guardFidChunks; }

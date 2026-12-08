@@ -197,6 +197,9 @@ public:
       callback(pair.second);
   }
 
+  // Heap memory of the symbol map, for /summary.
+  size_t getMapMemorySize() const { return symMap.getMemorySize(); }
+
   std::vector<BitcodeFile *> bitcodeFileInstances;
 
   DefinedRegular *loadConfigSym = nullptr;
