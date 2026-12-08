@@ -742,7 +742,7 @@ MemoryBufferRef LinkerDriver::convertResToCOFF(ArrayRef<MemoryBufferRef> mbs,
     Fatal(ctx) << "failed to write .res to COFF: " << toString(e.takeError());
 
   MemoryBufferRef mbref = **e;
-  make<std::unique_ptr<MemoryBuffer>>(std::move(*e)); // take ownership
+  memoryBuffers.push_back(std::move(*e)); // take ownership
   return mbref;
 }
 

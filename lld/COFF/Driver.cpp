@@ -289,7 +289,7 @@ void LinkerDriver::countInputBuffer(const MemoryBuffer &mb) {
 MemoryBufferRef LinkerDriver::takeBuffer(std::unique_ptr<MemoryBuffer> mb) {
   MemoryBufferRef mbref = *mb;
   countInputBuffer(*mb);
-  make<std::unique_ptr<MemoryBuffer>>(std::move(mb)); // take ownership
+  memoryBuffers.push_back(std::move(mb)); // take ownership
 
   if (ctx.driver.tar)
     ctx.driver.tar->append(relativeToRoot(mbref.getBufferIdentifier()),
@@ -3104,6 +3104,20 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     checkError(timeTraceProfilerWrite(
         args.getLastArgValue(OPT_time_trace_eq).str(), config->outputFile));
     timeTraceProfilerCleanup();
+  }
+
+  // When the process exits, the OS tears down the input file mappings on one
+  // thread, which takes seconds when tens of GB of inputs are resident. Release
+  // them in parallel instead. Nothing reads the inputs after this point.
+  if (ctx.e.exitEarly && parallel::strategy.compute_thread_count() > 1) {
+    parallelForEach(memoryBuffers, [](std::unique_ptr<MemoryBuffer> &mb) {
+#ifndef _WIN32
+      // munmap() is serialized by the address space lock, but dropping the
+      // pages first is not.
+      mb->dontNeedIfMmap();
+#endif
+      mb.reset();
+    });
   }
 }
 

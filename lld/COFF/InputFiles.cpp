@@ -277,7 +277,7 @@ lld::coff::getArchiveMembers(COFFLinkerContext &ctx, Archive *file) {
   // other inputs, so that /summary counts them.
   for (std::unique_ptr<MemoryBuffer> &mb : file->takeThinBuffers()) {
     ctx.driver.countInputBuffer(*mb);
-    make<std::unique_ptr<MemoryBuffer>>(std::move(mb));
+    ctx.driver.memoryBuffers.push_back(std::move(mb));
   }
   return v;
 }

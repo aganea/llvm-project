@@ -112,6 +112,11 @@ public:
   uint64_t readInputBytes = 0;
   void countInputBuffer(const MemoryBuffer &mb);
 
+  // The input buffers that the driver owns: files read from disk, members of
+  // thin archives, and buffers created for inputs, such as converted
+  // resources. Members of regular archives are ranges of the archive's buffer.
+  std::vector<std::unique_ptr<MemoryBuffer>> memoryBuffers;
+
   void pullArm64ECIcallHelper();
 
 private:
