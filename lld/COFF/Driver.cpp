@@ -297,6 +297,30 @@ MemoryBufferRef LinkerDriver::takeBuffer(std::unique_ptr<MemoryBuffer> mb) {
   return mbref;
 }
 
+void LinkerDriver::sortInputBuffers() {
+  buffersByAddress.clear();
+  for (std::unique_ptr<MemoryBuffer> &mb : memoryBuffers)
+    buffersByAddress.push_back(mb.get());
+  llvm::sort(buffersByAddress, [](MemoryBuffer *a, MemoryBuffer *b) {
+    return a->getBufferStart() < b->getBufferStart();
+  });
+}
+
+void LinkerDriver::dontNeedInput(ArrayRef<uint8_t> data) const {
+  // Find the last buffer that starts at or before data.
+  const char *p = reinterpret_cast<const char *>(data.data());
+  auto it = llvm::upper_bound(buffersByAddress, p,
+                              [](const char *p, const MemoryBuffer *mb) {
+                                return p < mb->getBufferStart();
+                              });
+  if (it == buffersByAddress.begin())
+    return;
+  MemoryBuffer *mb = *std::prev(it);
+  size_t offset = p - mb->getBufferStart();
+  if (offset + data.size() <= mb->getBufferSize())
+    mb->dontNeedIfMmap(offset, data.size());
+}
+
 InputFile *LinkerDriver::addObjectFile(COFFLinkerContext &ctx,
                                        MemoryBufferRef mb,
                                        StringRef archiveName,
