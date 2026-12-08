@@ -87,6 +87,29 @@ void TpiStreamBuilder::addTypeRecords(ArrayRef<uint8_t> Types,
   llvm::append_range(TypeHashes, Hashes);
 }
 
+Error TpiStreamBuilder::writeTypeRecordsEarly(ArrayRef<uint8_t> Types,
+                                              ArrayRef<uint16_t> Sizes,
+                                              ArrayRef<uint32_t> Hashes) {
+  assert(Msf.isStreaming() && "the MSF file is not being streamed");
+  assert(TypeRecBuffers.empty() &&
+         "cannot write records early after adding some");
+  if (Types.empty())
+    return Error::success();
+  assert(((Types.size() & 3) == 0) &&
+         "The type record's size is not a multiple of 4 bytes which will "
+         "cause misalignment in the output TPI stream!");
+  assert(Sizes.size() == Hashes.size() && "sizes and hashes should be in sync");
+  if (WrittenStream.Size == 0) {
+    // Leave room for the header, which commit() writes.
+    uint8_t Room[sizeof(TpiStreamHeader)] = {};
+    if (auto EC = Msf.appendToPendingStream(WrittenStream, Room))
+      return EC;
+  }
+  updateTypeIndexOffsets(Sizes);
+  llvm::append_range(TypeHashes, Hashes);
+  return Msf.appendToPendingStream(WrittenStream, Types);
+}
+
 Error TpiStreamBuilder::finalize() {
   if (Header)
     return Error::success();
@@ -138,8 +161,13 @@ uint32_t TpiStreamBuilder::calculateIndexOffsetSize() const {
 
 Error TpiStreamBuilder::finalizeMsfLayout() {
   uint32_t Length = calculateSerializedLength();
-  if (auto EC = Msf.setStreamSize(Idx, Length))
+  if (WrittenStream.Size) {
+    assert(WrittenStream.Size == Length && "records missing from the file");
+    if (auto EC = Msf.setPendingStream(Idx, std::move(WrittenStream)))
+      return EC;
+  } else if (auto EC = Msf.setStreamSize(Idx, Length)) {
     return EC;
+  }
 
   uint32_t HashStreamSize =
       calculateHashBufferSize() + calculateIndexOffsetSize();

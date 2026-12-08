@@ -23,7 +23,9 @@
 #include "llvm/DebugInfo/PDB/Native/TpiStreamBuilder.h"
 #include "llvm/Support/BinaryStreamWriter.h"
 #include "llvm/Support/CRC.h"
+#include "llvm/Support/Parallel.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/Process.h"
 #include "llvm/Support/TimeProfiler.h"
 
 #include <ctime>
@@ -284,11 +286,24 @@ void PDBFileBuilder::commitInjectedSources(WritableBinaryStream &MsfBuffer,
   }
 }
 
+// Read a byte of every page of \p Data, in parallel.
+static void faultIn(ArrayRef<uint8_t> Data) {
+  const size_t PageSize = sys::Process::getPageSizeEstimate();
+  const size_t ChunkSize = 1 << 20;
+  parallelFor(0, divideCeil(Data.size(), ChunkSize), [&](size_t I) {
+    const volatile uint8_t *P = Data.data();
+    size_t End = std::min(Data.size(), (I + 1) * ChunkSize);
+    for (size_t J = I * ChunkSize; J < End; J += PageSize)
+      (void)P[J];
+  });
+}
+
 Error PDBFileBuilder::commit(StringRef Filename, codeview::GUID *Guid) {
   assert(!Filename.empty());
   if (auto EC = finalizeMsfLayout())
     return EC;
 
+  bool Streamed = Msf->isStreaming();
   MSFLayout Layout;
   Expected<FileBufferByteStream> ExpectedMsfBuffer =
       Msf->commit(Filename, Layout);
@@ -371,9 +386,13 @@ Error PDBFileBuilder::commit(StringRef Filename, codeview::GUID *Guid) {
   if (Info->hashPDBContentsToGUID()) {
     llvm::TimeTraceScope timeScope("Compute build ID");
 
-    // Compute a hash of all sections of the output file.
-    uint64_t Digest =
-        xxh3_64bits({Buffer.getBufferStart(), Buffer.getBufferEnd()});
+    // Compute a hash of all sections of the output file. What was streamed to
+    // the file before commit is not mapped in yet, and faulting it in one
+    // page at a time, as the hash reads it, takes longer than the hash.
+    ArrayRef<uint8_t> Contents(Buffer.getBufferStart(), Buffer.getBufferEnd());
+    if (Streamed)
+      faultIn(Contents);
+    uint64_t Digest = xxh3_64bits(Contents);
 
     H->Age = 1;
 
