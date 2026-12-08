@@ -73,6 +73,11 @@ public:
   /// function should not be called on a writable buffer.
   virtual void dontNeedIfMmap() {}
 
+  /// Same as dontNeedIfMmap(), for the whole pages within
+  /// [Offset, Offset + Len) of the buffer. Pages that also hold bytes outside
+  /// the range stay, except past the end of the buffer.
+  virtual void dontNeedIfMmap(size_t Offset, size_t Len) {}
+
   /// Mark the buffer as to-be-used in a near future. This shall trigger OS
   /// prefetching from the storage device and into memory, if possible.
   /// This should be use purely as an read optimization.

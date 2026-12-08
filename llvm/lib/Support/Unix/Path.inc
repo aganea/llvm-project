@@ -957,15 +957,12 @@ std::error_code mapped_file_region::sync() const {
   return std::error_code();
 }
 
-void mapped_file_region::dontNeedImpl() {
-  assert(Mode == mapped_file_region::readonly);
-  if (!Mapping)
-    return;
+void mapped_file_region::dontNeedImpl(size_t Offset, size_t Len) {
 #ifdef __linux__
   // Linux's MADV_DONTNEED unmaps the pages and reduces RSS. Other systems
   // treat it as a hint (macOS keeps the pages resident), and glibc and musl's
   // posix_madvise ignore POSIX_MADV_DONTNEED.
-  ::madvise(Mapping, Size, MADV_DONTNEED);
+  ::madvise(static_cast<char *>(Mapping) + Offset, Len, MADV_DONTNEED);
 #endif
 }
 

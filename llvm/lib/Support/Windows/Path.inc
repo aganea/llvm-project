@@ -1407,7 +1407,12 @@ void mapped_file_region::unmapImpl() {
   }
 }
 
-void mapped_file_region::dontNeedImpl() {}
+void mapped_file_region::dontNeedImpl(size_t Offset, size_t Len) {
+  // Unlocking pages that are not locked removes them from the working set,
+  // and fails with ERROR_NOT_LOCKED. The pages stay mapped, and accessing
+  // them again reads them from the file cache.
+  ::VirtualUnlock(static_cast<char *>(Mapping) + Offset, Len);
+}
 
 void mapped_file_region::randomAccessImpl() {}
 

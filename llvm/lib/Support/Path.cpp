@@ -1224,6 +1224,21 @@ const char *mapped_file_region::const_data() const {
   return reinterpret_cast<const char *>(Mapping);
 }
 
+void mapped_file_region::dontNeed(size_t Offset, size_t Len) {
+  assert(Mode == mapped_file_region::readonly);
+  if (!Mapping || Offset >= Size)
+    return;
+  // Only drop whole pages, since the others also hold data outside the range.
+  // The mapping starts at a page boundary, and the rest of its last page holds
+  // nothing else.
+  size_t PageSize = Process::getPageSizeEstimate();
+  size_t Begin = alignTo(Offset, PageSize);
+  size_t End = Len >= Size - Offset ? alignTo(Size, PageSize)
+                                    : alignDown(Offset + Len, PageSize);
+  if (Begin < End)
+    dontNeedImpl(Begin, End - Begin);
+}
+
 Error readNativeFileToEOF(file_t FileHandle, SmallVectorImpl<char> &Buffer,
                           ssize_t ChunkSize) {
   sandbox::violationIfEnabled();

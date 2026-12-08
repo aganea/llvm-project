@@ -21,6 +21,7 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FileUtilities.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Process.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/TargetParser/Host.h"
 #include "llvm/TargetParser/Triple.h"
@@ -36,11 +37,13 @@
 #include "llvm/Support/Windows/WindowsSupport.h"
 #include "llvm/Support/WindowsError.h"
 #include <fileapi.h>
+#include <psapi.h>
 #include <windows.h>
 #include <winerror.h>
 #endif
 
 #ifdef LLVM_ON_UNIX
+#include <fcntl.h>
 #include <pwd.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1795,6 +1798,107 @@ TEST_F(FileSystemTest, FileMapping) {
   }
   ASSERT_NO_ERROR(fs::remove(TempPath));
 }
+
+#if defined(_WIN32) || defined(__linux__)
+// Return a string with one character per page of [Begin, Begin + Size): 'R' if
+// the page is in the process's working set or resident set, '-' otherwise.
+static std::string residentPages(const char *Begin, size_t Size) {
+  size_t PageSize = Process::getPageSizeEstimate();
+  std::string Result;
+#ifdef _WIN32
+  for (size_t I = 0; I < Size; I += PageSize) {
+    PSAPI_WORKING_SET_EX_INFORMATION Info = {};
+    Info.VirtualAddress = const_cast<char *>(Begin + I);
+    if (!::QueryWorkingSetEx(::GetCurrentProcess(), &Info, sizeof(Info)))
+      return "QueryWorkingSetEx failed";
+    Result += Info.VirtualAttributes.Valid ? 'R' : '-';
+  }
+#else
+  // Bit 63 of each 8-byte entry of /proc/self/pagemap tells if the page is
+  // present.
+  int FD = ::open("/proc/self/pagemap", O_RDONLY);
+  if (FD < 0)
+    return "cannot open /proc/self/pagemap";
+  for (size_t I = 0; I < Size; I += PageSize) {
+    uint64_t Entry = 0;
+    off_t Offset = (uintptr_t(Begin) + I) / PageSize * sizeof(Entry);
+    if (::pread(FD, &Entry, sizeof(Entry), Offset) != sizeof(Entry)) {
+      ::close(FD);
+      return "cannot read /proc/self/pagemap";
+    }
+    Result += Entry >> 63 ? 'R' : '-';
+  }
+  ::close(FD);
+#endif
+  return Result;
+}
+
+// Read one byte of each page of [Begin, Begin + Size).
+static void touchPages(const char *Begin, size_t Size) {
+  size_t PageSize = Process::getPageSizeEstimate();
+  for (size_t I = 0; I < Size; I += PageSize)
+    (void)*static_cast<const volatile char *>(Begin + I);
+}
+
+TEST_F(FileSystemTest, FileMappingDontNeed) {
+  // Create a file of eight and a half pages.
+  size_t PageSize = Process::getPageSizeEstimate();
+  size_t Size = 8 * PageSize + PageSize / 2;
+  int FD;
+  SmallString<64> TempPath;
+  ASSERT_NO_ERROR(fs::createTemporaryFile("prefix", "temp", FD, TempPath));
+  {
+    raw_fd_ostream OS(FD, /*shouldClose=*/true);
+    OS << std::string(Size, 'x');
+  }
+  llvm::scope_exit Cleanup([&] { fs::remove(TempPath); });
+
+  ASSERT_NO_ERROR(fs::openFileForRead(Twine(TempPath), FD));
+  std::error_code EC;
+  {
+    fs::mapped_file_region MFR(fs::convertFDToNativeFile(FD),
+                               fs::mapped_file_region::readonly, Size, 0, EC);
+    ASSERT_NO_ERROR(EC);
+    const char *Data = MFR.const_data();
+    touchPages(Data, Size);
+    EXPECT_EQ(residentPages(Data, Size), "RRRRRRRRR");
+
+    // Only whole pages within the range are dropped.
+    MFR.dontNeed(PageSize + 1, 4 * PageSize);
+    EXPECT_EQ(residentPages(Data, Size), "RR---RRRR");
+
+    // A range that reaches the end of the mapping includes its last page.
+    MFR.dontNeed(7 * PageSize, Size);
+    EXPECT_EQ(residentPages(Data, Size), "RR---RR--");
+
+    MFR.dontNeed();
+    EXPECT_EQ(residentPages(Data, Size), "---------");
+
+    // The contents can still be read. (Linux may also map the neighbors of
+    // the page that is read.)
+    EXPECT_EQ(Data[3 * PageSize], 'x');
+    EXPECT_EQ(residentPages(Data + 3 * PageSize, 1), "R");
+  }
+
+  // A buffer that starts in the middle of a page: the mapping starts at the
+  // beginning of the file. Map more than the 4 pages under which MemoryBuffer
+  // reads files instead.
+  ErrorOr<std::unique_ptr<MemoryBuffer>> MB =
+      MemoryBuffer::getOpenFileSlice(fs::convertFDToNativeFile(FD), TempPath,
+                                     Size - PageSize / 2, PageSize / 2);
+  ASSERT_NO_ERROR(MB.getError());
+  ASSERT_EQ((*MB)->getBufferKind(), MemoryBuffer::MemoryBuffer_MMap);
+  const char *MapBegin = (*MB)->getBufferStart() - PageSize / 2;
+  touchPages(MapBegin, Size);
+  EXPECT_EQ(residentPages(MapBegin, Size), "RRRRRRRRR");
+  // The first page also holds bytes before the buffer, so it stays.
+  (*MB)->dontNeedIfMmap(0, 2 * PageSize);
+  EXPECT_EQ(residentPages(MapBegin, Size), "R-RRRRRRR");
+  (*MB)->dontNeedIfMmap(6 * PageSize, Size);
+  EXPECT_EQ(residentPages(MapBegin, Size), "R-RRRRR--");
+  ASSERT_EQ(close(FD), 0);
+}
+#endif
 
 TEST_F(FileSystemTest, FileMappingSync) {
   // Create a temp file.
