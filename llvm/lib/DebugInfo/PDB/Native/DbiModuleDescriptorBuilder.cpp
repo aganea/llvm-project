@@ -16,6 +16,7 @@
 #include "llvm/DebugInfo/MSF/MappedBlockStream.h"
 #include "llvm/DebugInfo/PDB/Native/RawConstants.h"
 #include "llvm/DebugInfo/PDB/Native/RawError.h"
+#include "llvm/Support/BinaryByteStream.h"
 #include "llvm/Support/BinaryStreamWriter.h"
 
 using namespace llvm;
@@ -110,6 +111,10 @@ uint32_t DbiModuleDescriptorBuilder::calculateC13DebugInfoSize() const {
   return Result;
 }
 
+uint32_t DbiModuleDescriptorBuilder::getC13Size() const {
+  return SymbolStreamReserved ? ReservedC13Size : calculateC13DebugInfoSize();
+}
+
 uint32_t DbiModuleDescriptorBuilder::calculateSerializedLength() const {
   uint32_t L = sizeof(Layout);
   uint32_t M = ModuleName.size() + 1;
@@ -121,7 +126,7 @@ void DbiModuleDescriptorBuilder::finalize() {
   Layout.FileNameOffs = 0; // TODO: Fix this
   Layout.Flags = 0;        // TODO: Fix this
   Layout.C11Bytes = 0;
-  Layout.C13Bytes = calculateC13DebugInfoSize();
+  Layout.C13Bytes = getC13Size();
   (void)Layout.Mod;         // Set in constructor
   (void)Layout.ModDiStream; // Set in finalizeMsfLayout
   Layout.NumFiles = SourceFiles.size();
@@ -136,9 +141,19 @@ void DbiModuleDescriptorBuilder::finalize() {
 
 Error DbiModuleDescriptorBuilder::finalizeMsfLayout() {
   this->Layout.ModDiStream = kInvalidStreamIndex;
-  uint32_t C13Size = calculateC13DebugInfoSize();
+  uint32_t C13Size = getC13Size();
   if (!C13Size && !SymbolByteSize)
     return Error::success();
+  if (SymbolStreamReserved) {
+    assert(SymbolStreamWritten && "the reserved stream was not written");
+    // The data is in the file already; give it its stream index now, in the
+    // same order as the streams of the other modules.
+    auto ExpectedSN = MSF.addPendingStream(std::move(ReservedStream));
+    if (!ExpectedSN)
+      return ExpectedSN.takeError();
+    Layout.ModDiStream = *ExpectedSN;
+    return Error::success();
+  }
   auto ExpectedSN =
       MSF.addStream(calculateDiSymbolStreamSize(SymbolByteSize, C13Size));
   if (!ExpectedSN)
@@ -166,10 +181,53 @@ Error DbiModuleDescriptorBuilder::commitSymbolStream(
   if (Layout.ModDiStream == kInvalidStreamIndex)
     return Error::success();
 
+  if (SymbolStreamWritten)
+    return Error::success();
+
   auto NS = WritableMappedBlockStream::createIndexedStream(
       MsfLayout, MsfBuffer, Layout.ModDiStream, MSF.getAllocator());
   WritableBinaryStreamRef Ref(*NS);
   BinaryStreamWriter SymbolWriter(Ref);
+  return writeSymbolStream(SymbolWriter);
+}
+
+Error DbiModuleDescriptorBuilder::reserveSymbolStream() {
+  assert(!SymbolStreamReserved && "the symbol stream was already reserved");
+  uint32_t C13Size = calculateC13DebugInfoSize();
+  if (C13Size || SymbolByteSize)
+    if (auto EC = MSF.extendPendingStream(
+            ReservedStream,
+            calculateDiSymbolStreamSize(SymbolByteSize, C13Size)))
+      return EC;
+  SymbolStreamReserved = true;
+  ReservedC13Size = C13Size;
+  return Error::success();
+}
+
+Error DbiModuleDescriptorBuilder::writeSymbolStreamEarly(
+    std::vector<uint8_t> &Scratch) {
+  assert(SymbolStreamReserved && "the symbol stream was not reserved");
+  assert(!SymbolStreamWritten && "the symbol stream was already written");
+  if (ReservedStream.Size) {
+    Scratch.resize(ReservedStream.Size);
+    MutableBinaryByteStream Stream(Scratch, llvm::endianness::little);
+    BinaryStreamWriter SymbolWriter(Stream);
+    if (auto EC = writeSymbolStream(SymbolWriter))
+      return EC;
+    if (auto EC = MSF.writePendingStream(ReservedStream, 0, Scratch))
+      return EC;
+  }
+  SymbolStreamWritten = true;
+  // Free what the stream was built from. SymbolByteSize stays: the module
+  // info record and the globals' offsets need it.
+  Symbols = {};
+  C13Builders = {};
+  StringTableFixups = {};
+  return Error::success();
+}
+
+Error DbiModuleDescriptorBuilder::writeSymbolStream(
+    BinaryStreamWriter &SymbolWriter) {
   // Write the symbols.
   if (auto EC = SymbolWriter.writeInteger<uint32_t>(COFF::DEBUG_SECTION_MAGIC))
     return EC;

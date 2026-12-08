@@ -11,6 +11,7 @@
 
 #include "llvm/DebugInfo/CodeView/CVRecord.h"
 #include "llvm/DebugInfo/CodeView/TypeIndex.h"
+#include "llvm/DebugInfo/MSF/MSFBuilder.h"
 #include "llvm/DebugInfo/PDB/Native/RawConstants.h"
 #include "llvm/Support/Allocator.h"
 #include "llvm/Support/BinaryStreamRef.h"
@@ -51,6 +52,14 @@ public:
                                ArrayRef<uint16_t> Sizes,
                                ArrayRef<uint32_t> Hashes);
 
+  /// Like addTypeRecords(), but write the records to the file now, so that
+  /// the caller can free them. The MSF builder must be streaming
+  /// (msf::MSFBuilder::beginStreaming()), and addTypeRecord(s)() cannot be
+  /// used on the same stream.
+  LLVM_ABI Error writeTypeRecordsEarly(ArrayRef<uint8_t> Types,
+                                       ArrayRef<uint16_t> Sizes,
+                                       ArrayRef<uint32_t> Hashes);
+
   LLVM_ABI Error finalizeMsfLayout();
 
   uint32_t getRecordCount() const { return TypeRecordCount; }
@@ -79,6 +88,8 @@ private:
   std::vector<codeview::TypeIndexOffset> TypeIndexOffsets;
   uint32_t HashStreamIndex = kInvalidStreamIndex;
   std::unique_ptr<BinaryByteStream> HashValueStream;
+  // The records written by writeTypeRecordsEarly(), after room for the header.
+  msf::MSFBuilder::PendingStream WrittenStream;
 
   const TpiStreamHeader *Header;
   uint32_t Idx;

@@ -13,6 +13,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/DebugInfo/CodeView/CVRecord.h"
 #include "llvm/DebugInfo/CodeView/DebugSubsectionRecord.h"
+#include "llvm/DebugInfo/MSF/MSFBuilder.h"
 #include "llvm/DebugInfo/PDB/Native/RawTypes.h"
 #include "llvm/Support/BinaryStreamRef.h"
 #include "llvm/Support/Compiler.h"
@@ -129,8 +130,25 @@ public:
   LLVM_ABI Error commitSymbolStream(const msf::MSFLayout &MsfLayout,
                                     WritableBinaryStreamRef MsfBuffer);
 
+  /// Allocate the blocks of the module's symbol stream in the file that the
+  /// MSF builder streams (msf::MSFBuilder::beginStreaming()), to write the
+  /// stream with writeSymbolStreamEarly(). Nothing can be added to the stream
+  /// afterwards. The order of the calls for different modules decides where
+  /// their streams go in the file.
+  LLVM_ABI Error reserveSymbolStream();
+
+  /// Write the stream reserved by reserveSymbolStream() now instead of at
+  /// commit, and free the symbols and debug subsections it is built from. The
+  /// merge callback is called from here. \p Scratch holds the stream while it
+  /// is serialized; reusing it avoids an allocation per module. Different
+  /// modules can be written in parallel, also while other threads reserve
+  /// streams.
+  LLVM_ABI Error writeSymbolStreamEarly(std::vector<uint8_t> &Scratch);
+
 private:
   uint32_t calculateC13DebugInfoSize() const;
+  uint32_t getC13Size() const;
+  Error writeSymbolStream(BinaryStreamWriter &SymbolWriter);
 
   void addSourceFile(StringRef Path);
   msf::MSFBuilder &MSF;
@@ -148,6 +166,14 @@ private:
   std::vector<StringTableFixup> StringTableFixups;
 
   std::vector<codeview::DebugSubsectionRecordBuilder> C13Builders;
+
+  // Set by reserveSymbolStream(): the size of the C13 part, whose builders
+  // writeSymbolStreamEarly() frees, and the stream's blocks.
+  bool SymbolStreamReserved = false;
+  uint32_t ReservedC13Size = 0;
+  msf::MSFBuilder::PendingStream ReservedStream;
+  // Set by writeSymbolStreamEarly().
+  bool SymbolStreamWritten = false;
 
   ModuleInfoHeader Layout;
 };
