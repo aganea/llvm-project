@@ -387,6 +387,11 @@ void GSIStreamBuilder::addGlobalSymbol(const codeview::CVSymbol &Symbol,
   Globals.push_back(Copy);
 }
 
+void GSIStreamBuilder::addUniqueGlobalSymbol(const codeview::CVSymbol &Symbol) {
+  GSH->RecordByteSize += Symbol.length();
+  Globals.push_back(Symbol);
+}
+
 // Serialize each public and write it.
 static Error writePublics(BinaryStreamWriter &Writer,
                           ArrayRef<BulkPublic> Publics) {
