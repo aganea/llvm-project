@@ -1363,22 +1363,25 @@ Error LTO::run(AddStreamFn AddStream, FileCache Cache) {
   // Compute "dead" symbols, we don't want to import/export these!
   DenseSet<GlobalValue::GUID> GUIDPreservedSymbols;
   DenseMap<GlobalValue::GUID, PrevailingType> GUIDPrevailingResolutions;
-  for (auto &Res : *GlobalResolutions) {
-    // Normally resolution have IR name of symbol. We can do nothing here
-    // otherwise. See comments in GlobalResolution struct for more details.
-    if (Res.second.IRName.empty())
-      continue;
+  {
+    llvm::TimeTraceScope timeScope("Collect preserved symbols");
+    for (auto &Res : *GlobalResolutions) {
+      // Normally resolution have IR name of symbol. We can do nothing here
+      // otherwise. See comments in GlobalResolution struct for more details.
+      if (Res.second.IRName.empty())
+        continue;
 
-    GlobalValue::GUID GUID = Res.second.getGUID();
+      GlobalValue::GUID GUID = Res.second.getGUID();
 
-    if (Res.second.VisibleOutsideSummary && Res.second.Prevailing)
-      GUIDPreservedSymbols.insert(GUID);
+      if (Res.second.VisibleOutsideSummary && Res.second.Prevailing)
+        GUIDPreservedSymbols.insert(GUID);
 
-    if (Res.second.ExportDynamic)
-      DynamicExportSymbols.insert(GUID);
+      if (Res.second.ExportDynamic)
+        DynamicExportSymbols.insert(GUID);
 
-    GUIDPrevailingResolutions[GUID] =
-        Res.second.Prevailing ? PrevailingType::Yes : PrevailingType::No;
+      GUIDPrevailingResolutions[GUID] =
+          Res.second.Prevailing ? PrevailingType::Yes : PrevailingType::No;
+    }
   }
 
   auto isPrevailing = [&](GlobalValue::GUID G) {
@@ -2128,18 +2131,21 @@ Error LTO::runThinLTO(AddStreamFn AddStream, FileCache Cache,
   // Summary).
   DenseMap<StringRef, GVSummaryMapTy> ModuleToDefinedGVSummaries(
       ThinLTO.ModuleMap.size());
-  ThinLTO.CombinedIndex.collectDefinedGVSummariesPerModule(
-      ModuleToDefinedGVSummaries);
-  // Create entries for any modules that didn't have any GV summaries
-  // (either they didn't have any GVs to start with, or we suppressed
-  // generation of the summaries because they e.g. had inline assembly
-  // uses that couldn't be promoted/renamed on export). This is so
-  // InProcessThinBackend::start can still launch a backend thread, which
-  // is passed the map of summaries for the module, without any special
-  // handling for this case.
-  for (auto &Mod : ThinLTO.ModuleMap)
-    if (!ModuleToDefinedGVSummaries.count(Mod.first))
-      ModuleToDefinedGVSummaries.try_emplace(Mod.first);
+  {
+    llvm::TimeTraceScope timeScope("Collect defined summaries per module");
+    ThinLTO.CombinedIndex.collectDefinedGVSummariesPerModule(
+        ModuleToDefinedGVSummaries);
+    // Create entries for any modules that didn't have any GV summaries
+    // (either they didn't have any GVs to start with, or we suppressed
+    // generation of the summaries because they e.g. had inline assembly
+    // uses that couldn't be promoted/renamed on export). This is so
+    // InProcessThinBackend::start can still launch a backend thread, which
+    // is passed the map of summaries for the module, without any special
+    // handling for this case.
+    for (auto &Mod : ThinLTO.ModuleMap)
+      if (!ModuleToDefinedGVSummaries.count(Mod.first))
+        ModuleToDefinedGVSummaries.try_emplace(Mod.first);
+  }
 
   FunctionImporter::ImportListsTy ImportLists(ThinLTO.ModuleMap.size());
   DenseMap<StringRef, FunctionImporter::ExportSetTy> ExportLists(
@@ -2183,9 +2189,13 @@ Error LTO::runThinLTO(AddStreamFn AddStream, FileCache Cache,
 
   // If allowed, upgrade public vcall visibility to linkage unit visibility in
   // the summaries before whole program devirtualization below.
-  updateVCallVisibilityInIndex(
-      LibraryOptions, ThinLTO.CombinedIndex, WholeProgramVisibilityEnabledInLTO,
-      DynamicExportSymbols, VisibleToRegularObjSymbols);
+  {
+    llvm::TimeTraceScope timeScope("Update vcall visibility in index");
+    updateVCallVisibilityInIndex(LibraryOptions, ThinLTO.CombinedIndex,
+                                 WholeProgramVisibilityEnabledInLTO,
+                                 DynamicExportSymbols,
+                                 VisibleToRegularObjSymbols);
+  }
 
   // Perform index-based WPD. This will return immediately if there are
   // no index entries in the typeIdMetadata map (e.g. if we are instead
@@ -2201,9 +2211,12 @@ Error LTO::runThinLTO(AddStreamFn AddStream, FileCache Cache,
       (WholeProgramVisibilityEnabledInLTO && !AlwaysRenamePromotedLocals)
           ? &ExternallyVisibleSymbolNames
           : nullptr;
-  runWholeProgramDevirtOnIndex(LibraryOptions, ThinLTO.CombinedIndex,
-                               ExportedGUIDs, LocalWPDTargetsMap,
-                               ExternallyVisibleSymbolNamesPtr);
+  {
+    llvm::TimeTraceScope timeScope("Whole program devirtualization on index");
+    runWholeProgramDevirtOnIndex(LibraryOptions, ThinLTO.CombinedIndex,
+                                 ExportedGUIDs, LocalWPDTargetsMap,
+                                 ExternallyVisibleSymbolNamesPtr);
+  }
 
   auto isPrevailing = [&](GlobalValue::GUID GUID, const GlobalValueSummary *S) {
     return ThinLTO.isPrevailingModuleForGUID(GUID, S->modulePath());
@@ -2224,28 +2237,37 @@ Error LTO::runThinLTO(AddStreamFn AddStream, FileCache Cache,
   // at -O0 because summary-based DCE is implemented using internalization, and
   // we must apply DCE consistently with the full LTO module in order to avoid
   // undefined references during the final link.
-  for (auto &Res : *GlobalResolutions) {
-    // If the symbol does not have external references or it is not prevailing,
-    // then not need to mark it as exported from a ThinLTO partition.
-    if (Res.second.Partition != GlobalResolution::External ||
-        !Res.second.isPrevailingIRSymbol())
-      continue;
-    auto GUID = Res.second.getGUID();
-    // Mark exported unless index-based analysis determined it to be dead.
-    if (ThinLTO.CombinedIndex.isGUIDLive(GUID))
-      ExportedGUIDs.insert(GUID);
+  {
+    llvm::TimeTraceScope timeScope("Compute exported symbols");
+    for (auto &Res : *GlobalResolutions) {
+      // If the symbol does not have external references or it is not
+      // prevailing, then not need to mark it as exported from a ThinLTO
+      // partition.
+      if (Res.second.Partition != GlobalResolution::External ||
+          !Res.second.isPrevailingIRSymbol())
+        continue;
+      auto GUID = Res.second.getGUID();
+      // Mark exported unless index-based analysis determined it to be dead.
+      if (ThinLTO.CombinedIndex.isGUIDLive(GUID))
+        ExportedGUIDs.insert(GUID);
+    }
   }
 
   // Reset the GlobalResolutions to deallocate the associated memory, as there
   // are no further accesses. We specifically want to do this before computing
   // cross module importing, which adds to peak memory via the computed import
   // and export lists.
-  releaseGlobalResolutionsMemory();
+  {
+    llvm::TimeTraceScope timeScope("Release global resolutions");
+    releaseGlobalResolutionsMemory();
+  }
 
-  if (Conf.OptLevel > 0)
+  if (Conf.OptLevel > 0) {
+    llvm::TimeTraceScope timeScope("Compute cross-module import");
     ComputeCrossModuleImport(LibraryOptions, ThinLTO.CombinedIndex,
                              ModuleToDefinedGVSummaries, isPrevailing,
                              ImportLists, ExportLists);
+  }
 
   // Any functions referenced by the jump table in the regular LTO object must
   // be exported.
@@ -2263,10 +2285,15 @@ Error LTO::runThinLTO(AddStreamFn AddStream, FileCache Cache,
 
   // Update local devirtualized targets that were exported by cross-module
   // importing or by other devirtualizations marked in the ExportedGUIDs set.
-  updateIndexWPDForExports(ThinLTO.CombinedIndex, isExported,
-                           LocalWPDTargetsMap, ExternallyVisibleSymbolNamesPtr);
+  {
+    llvm::TimeTraceScope timeScope("Update index WPD for exports");
+    updateIndexWPDForExports(ThinLTO.CombinedIndex, isExported,
+                             LocalWPDTargetsMap,
+                             ExternallyVisibleSymbolNamesPtr);
+  }
 
   if (ExternallyVisibleSymbolNamesPtr) {
+    llvm::TimeTraceScope timeScope("Collect externally visible names");
     // Add to ExternallyVisibleSymbolNames the set of unique names used by all
     // externally visible symbols in the index.
     for (auto &I : ThinLTO.CombinedIndex) {
@@ -2282,23 +2309,35 @@ Error LTO::runThinLTO(AddStreamFn AddStream, FileCache Cache,
     }
   }
 
-  thinLTOInternalizeAndPromoteInIndex(ThinLTO.CombinedIndex, isExported,
-                                      isPrevailing,
-                                      ExternallyVisibleSymbolNamesPtr);
+  {
+    llvm::TimeTraceScope timeScope("Internalize and promote in index");
+    thinLTOInternalizeAndPromoteInIndex(ThinLTO.CombinedIndex, isExported,
+                                        isPrevailing,
+                                        ExternallyVisibleSymbolNamesPtr);
+  }
 
   auto recordNewLinkage = [&](StringRef ModuleIdentifier,
                               GlobalValue::GUID GUID,
                               GlobalValue::LinkageTypes NewLinkage) {
     ResolvedODR[ModuleIdentifier][GUID] = NewLinkage;
   };
-  thinLTOResolvePrevailingInIndex(LibraryOptions, Conf, ThinLTO.CombinedIndex,
-                                  isPrevailing, recordNewLinkage,
-                                  GUIDPreservedSymbols);
+  {
+    llvm::TimeTraceScope timeScope("Resolve prevailing in index");
+    thinLTOResolvePrevailingInIndex(LibraryOptions, Conf, ThinLTO.CombinedIndex,
+                                    isPrevailing, recordNewLinkage,
+                                    GUIDPreservedSymbols);
+  }
 
-  thinLTOPropagateFunctionAttrs(LibraryOptions, ThinLTO.CombinedIndex,
-                                isPrevailing);
+  {
+    llvm::TimeTraceScope timeScope("Propagate function attributes");
+    thinLTOPropagateFunctionAttrs(LibraryOptions, ThinLTO.CombinedIndex,
+                                  isPrevailing);
+  }
 
-  generateParamAccessSummary(Conf.LibraryOptions, ThinLTO.CombinedIndex);
+  {
+    llvm::TimeTraceScope timeScope("Generate param access summary");
+    generateParamAccessSummary(Conf.LibraryOptions, ThinLTO.CombinedIndex);
+  }
 
   if (llvm::timeTraceProfilerEnabled())
     llvm::timeTraceProfilerEnd();
