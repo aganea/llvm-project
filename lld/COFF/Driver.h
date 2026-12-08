@@ -113,8 +113,9 @@ public:
   void countInputBuffer(const MemoryBuffer &mb);
 
   // The input buffers that the driver owns: files read from disk, members of
-  // thin archives, and buffers created for inputs, such as converted
-  // resources. Members of regular archives are ranges of the archive's buffer.
+  // thin archives, buffers created for inputs, such as converted resources,
+  // and native objects that LTO took from its cache or from DTLTO. Members of
+  // regular archives are ranges of the archive's buffer.
   std::vector<std::unique_ptr<MemoryBuffer>> memoryBuffers;
 
   // Hint that the pages within `data`, part of an input buffer, are not needed
