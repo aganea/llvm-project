@@ -25,6 +25,7 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/Support/raw_ostream.h"
 #include <memory>
+#include <thread>
 #include <vector>
 
 namespace llvm::lto {
@@ -50,6 +51,8 @@ public:
 
 private:
   std::unique_ptr<llvm::lto::LTO> ltoObj;
+  // Frees ltoObj once compile() no longer needs it.
+  std::thread ltoObjCleanup;
   std::vector<std::pair<std::string, SmallString<0>>> buf;
   std::vector<std::unique_ptr<MemoryBuffer>> files;
   std::vector<std::string> file_names;

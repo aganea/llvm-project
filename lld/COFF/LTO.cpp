@@ -162,11 +162,16 @@ BitcodeCompiler::BitcodeCompiler(COFFLinkerContext &c) : ctx(c) {
         !ctx.config.saveTempsArgs.empty());
 }
 
-BitcodeCompiler::~BitcodeCompiler() = default;
+BitcodeCompiler::~BitcodeCompiler() {
+  if (ltoObjCleanup.joinable())
+    ltoObjCleanup.join();
+}
 
 void BitcodeCompiler::waitForLTOCleanup() {
   if (ltoObj)
     ltoObj->waitForCleanup();
+  if (ltoObjCleanup.joinable())
+    ltoObjCleanup.join();
 }
 
 static void undefine(Symbol *s) { replaceSymbol<Undefined>(s, s->getName()); }
@@ -251,6 +256,14 @@ std::vector<InputFile *> BitcodeCompiler::compile() {
 
   if (!ctx.config.ltoCache.empty())
     check(pruneCache(ctx.config.ltoCache, ctx.config.ltoCachePolicy, files));
+
+  // The LTO object now mostly holds the combined summary index, which can take
+  // several GB and is no longer needed: free it on another thread while the
+  // link goes on. waitForLTOCleanup() waits for it. A DTLTO object may still
+  // have asynchronous cleanup to do, so keep it.
+  if (ctx.config.dtltoDistributor.empty())
+    ltoObjCleanup =
+        std::thread([obj = std::move(ltoObj)]() mutable { obj.reset(); });
 
   std::vector<InputFile *> ret;
   bool emitASM = ctx.config.emit == EmitKind::ASM;
