@@ -1,0 +1,31 @@
+Check that the ghash table is sized from an estimate of the number of unique
+types, that type merging starts over with a bigger table if the table turns
+out too small, and that the output does not depend on the table size.
+
+RUN: yaml2obj %p/Inputs/pdb-hashes-1.yaml -o %t.1.obj
+RUN: cp %t.1.obj %t.1b.obj
+RUN: cp %t.1.obj %t.1c.obj
+RUN: yaml2obj %p/Inputs/pdb-hashes-2.yaml -o %t.2.obj
+
+Most of the 53 input type records are duplicates: the table has two cells per
+unique type.
+RUN: lld-link /debug:ghash /verbose /force:multiple /entry:main /nodefaultlib \
+RUN:   %t.1.obj %t.1b.obj %t.1c.obj %t.2.obj /pdb:%t.pdb /out:%t.exe 2>&1 \
+RUN:   | FileCheck --check-prefix=ESTIMATE %s
+ESTIMATE-NOT: too small
+ESTIMATE: ghash table load factor: 50.00% (size 19 / capacity 38)
+
+RUN: lld-link /debug:ghash /verbose /force:multiple /entry:main /nodefaultlib \
+RUN:   /lldghashtablesize:2 %t.1.obj %t.1b.obj %t.1c.obj %t.2.obj \
+RUN:   /pdb:%t.small.pdb /out:%t.small.exe 2>&1 \
+RUN:   | FileCheck --check-prefix=SMALL %s
+SMALL: ghash table of 2 cells is too small, retrying with 53 cells
+SMALL: ghash table load factor: 35.85% (size 19 / capacity 53)
+
+RUN: llvm-pdbutil dump -types -ids -globals %t.pdb > %t.txt
+RUN: llvm-pdbutil dump -types -ids -globals %t.small.pdb > %t.small.txt
+RUN: diff %t.txt %t.small.txt
+
+RUN: not lld-link /debug:ghash /lldghashtablesize:0 %t.2.obj 2>&1 \
+RUN:   | FileCheck --check-prefix=BAD %s
+BAD: /lldghashtablesize: expected a positive integer, but got '0'

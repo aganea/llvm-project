@@ -138,6 +138,8 @@ struct Configuration {
   bool debug = false;
   bool includeDwarfChunks = false;
   bool debugGHashes = false;
+  // For testing: the initial size of the ghash table, instead of an estimate.
+  uint32_t ghashTableSize = 0;
   bool writeSymtab = false;
   bool driver = false;
   bool driverUponly = false;

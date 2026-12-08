@@ -1924,6 +1924,13 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     }
   }
 
+  // Handle /lldghashtablesize, for testing.
+  if (auto *arg = args.getLastArg(OPT_lldghashtablesize))
+    if (!llvm::to_integer(arg->getValue(), config->ghashTableSize, 0) ||
+        config->ghashTableSize == 0)
+      Err(ctx) << "/lldghashtablesize: expected a positive integer, but got '"
+               << arg->getValue() << "'";
+
   // Handle /demangle
   config->demangle = args.hasFlag(OPT_demangle, OPT_demangle_no, true);
 
