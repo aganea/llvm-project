@@ -124,6 +124,31 @@ public:
 
   std::optional<PDBStats> pdbStats;
 
+  // Bump allocators kept apart from bAlloc() so that /summary can tell what
+  // the bump-allocated memory is used for. Like bAlloc(), they are only freed
+  // along with the context.
+  llvm::BumpPtrAllocator pdbBuilderAlloc;   // PDBFileBuilder: MSF, DBI, GSI.
+  llvm::BumpPtrAllocator globalSymbolAlloc; // Copies of global symbols.
+  llvm::BumpPtrAllocator typeTableAlloc;    // TypeMerger, /debug:noghash.
+  llvm::BumpPtrAllocator relocAlloc;        // Sorted or rewritten relocs.
+
+  // The peak memory of the process before this link, in KiB. /summary
+  // subtracts it from the final peak to estimate what this link allocated.
+  uint64_t peakMemoryAtStart = 0;
+
+  // For /summary: the memory of the process and the sizes of the larger data
+  // structures at points of the link. See checkpointMemory().
+  struct MemoryCheckpoint {
+    llvm::StringRef name;
+    uint64_t current = 0;                 // KiB, as reported by the OS.
+    uint64_t peak = 0;                    // KiB, as reported by the OS.
+    llvm::SmallVector<uint64_t, 0> items; // Bytes, see memoryItemNames.
+  };
+  std::vector<MemoryCheckpoint> memoryCheckpoints;
+
+  // Bytes of the ghash table and of its sorted entries, while they exist.
+  uint64_t ghashTableBytes = 0;
+
   Configuration config;
 
   DynamicRelocsChunk *dynamicRelocs = nullptr;

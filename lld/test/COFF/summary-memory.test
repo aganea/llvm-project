@@ -1,11 +1,62 @@
 Check the memory usage section of /summary, with and without a PDB.
 
-RUN: lld-link %S/Inputs/precomp-a.obj %S/Inputs/precomp-b.obj %S/Inputs/precomp.obj /nodefaultlib /entry:main /debug /pdb:%t.pdb /out:%t.exe /summary | FileCheck %s
-RUN: lld-link %S/Inputs/precomp-a.obj %S/Inputs/precomp-b.obj %S/Inputs/precomp.obj /nodefaultlib /entry:main /out:%t.exe /summary | FileCheck %s
+RUN: lld-link %S/Inputs/precomp-a.obj %S/Inputs/precomp-b.obj %S/Inputs/precomp.obj /nodefaultlib /entry:main /debug /pdb:%t.pdb /out:%t.exe /summary | FileCheck --check-prefixes=CHECK,DEBUG %s
+RUN: lld-link %S/Inputs/precomp-a.obj %S/Inputs/precomp-b.obj %S/Inputs/precomp.obj /nodefaultlib /entry:main /out:%t.exe /summary | FileCheck --check-prefixes=CHECK,NODEBUG %s
 
+The arenas take ten lines at most: with more than nine types, the smallest ones
+are summed up in one line. The link with a PDB has more than nine types, the
+other one less. The only input files are the three objects.
+
+CHECK:       [[OBJBYTES:[0-9,]+]] Size of all consumed OBJ files (non-lazy), in bytes
 CHECK:                                   Memory usage
-CHECK-NEXT: --------------------------------------------------------------------------------
-CHECK:      {{[0-9,]+}} {{.*}}SectionChunk ({{[0-9]+}} B/object)
-CHECK:      {{[0-9,]+}} Interned strings & misc (bAlloc)
-CHECK-NEXT: {{[0-9,]+}} Total make<> arena memory
-CHECK-NEXT: {{[0-9,]+}} Input file buffers
+CHECK-NEXT:  --------------------------------------------------------------------------------
+CHECK-NEXT:  {{[0-9,]+}} make<> arenas
+DEBUG-NEXT:  {{[0-9,]+}}   {{.+}} ({{[0-9]+}} B/object)
+DEBUG-NEXT:  {{[0-9,]+}}   {{.+}} ({{[0-9]+}} B/object)
+DEBUG-NEXT:  {{[0-9,]+}}   {{.+}} ({{[0-9]+}} B/object)
+DEBUG-NEXT:  {{[0-9,]+}}   {{.+}} ({{[0-9]+}} B/object)
+DEBUG-NEXT:  {{[0-9,]+}}   {{.+}} ({{[0-9]+}} B/object)
+DEBUG-NEXT:  {{[0-9,]+}}   {{.+}} ({{[0-9]+}} B/object)
+DEBUG-NEXT:  {{[0-9,]+}}   {{.+}} ({{[0-9]+}} B/object)
+DEBUG-NEXT:  {{[0-9,]+}}   {{.+}} ({{[0-9]+}} B/object)
+DEBUG-NEXT:  {{[0-9,]+}}   {{[0-9]+}} other types
+DEBUG-NEXT:  {{[0-9,]+}} Bump allocators
+NODEBUG-NOT: other types
+NODEBUG:     {{[0-9,]+}} Bump allocators
+CHECK-NEXT: {{[0-9,]+}}   PDB global symbols
+CHECK-NEXT: {{[0-9,]+}}   PDB builder (MSF, DBI, GSI)
+CHECK-NEXT: {{[0-9,]+}}   Type tables (/debug:noghash)
+CHECK-NEXT: {{[0-9,]+}}   Rewritten relocations
+CHECK-NEXT: {{[0-9,]+}}   Strings & misc (bAlloc)
+CHECK-NEXT: {{^ *}}[[OBJBYTES]] Input files
+CHECK-NEXT: {{[0-9,]+}}   mapped
+CHECK-NEXT: {{[0-9,]+}}   read into memory
+CHECK-NOT:  Timings
+
+An archive is not a consumed object file, but it is an input file. Here no
+member of the archive is used.
+
+RUN: rm -f %t.lib
+RUN: llvm-lib /out:%t.lib %S/Inputs/ret42.obj
+RUN: lld-link %S/Inputs/precomp-a.obj %S/Inputs/precomp-b.obj %S/Inputs/precomp.obj /nodefaultlib /entry:main /out:%t.exe /summary > %t.objs.txt
+RUN: lld-link %S/Inputs/precomp-a.obj %S/Inputs/precomp-b.obj %S/Inputs/precomp.obj %t.lib /nodefaultlib /entry:main /out:%t.exe /summary > %t.lib.txt
+RUN: cat %t.objs.txt %t.lib.txt | FileCheck --check-prefix=ARCHIVE %s
+
+ARCHIVE:     {{^ *}}[[OBJBYTES:[0-9,]+]] Size of all consumed OBJ files (non-lazy), in bytes
+ARCHIVE:     {{^ *}}[[OBJBYTES]] Input files
+ARCHIVE:     {{^ *}}[[OBJBYTES]] Size of all consumed OBJ files (non-lazy), in bytes
+ARCHIVE-NOT: {{^ *}}[[OBJBYTES]] Input files
+ARCHIVE:     {{[0-9,]+}}   mapped
+
+With /time, the timings get a header of their own.
+
+RUN: lld-link %S/Inputs/precomp-a.obj %S/Inputs/precomp-b.obj %S/Inputs/precomp.obj /nodefaultlib /entry:main /out:%t.exe /summary /time | FileCheck --check-prefix=TIME %s
+RUN: lld-link %S/Inputs/precomp-a.obj %S/Inputs/precomp-b.obj %S/Inputs/precomp.obj /nodefaultlib /entry:main /out:%t.exe /time | FileCheck --check-prefix=NOSUMMARY %s
+
+TIME:                                   Memory usage
+TIME:                                      Timings
+TIME-NEXT: --------------------------------------------------------------------------------
+TIME-NEXT:   Input File Reading:
+
+NOSUMMARY-NOT: Timings
+NOSUMMARY:     Input File Reading:

@@ -66,7 +66,9 @@ template <class T> struct SpecificAlloc : public SpecificAllocBase {
   }
   size_t getTotalMemory() const override { return alloc.getTotalMemory(); }
   size_t getObjectSize() const override { return sizeof(T); }
-  llvm::StringRef getTypeName() const override { return llvm::getTypeName<T>(); }
+  llvm::StringRef getTypeName() const override {
+    return llvm::getTypeName<T>();
+  }
   llvm::SpecificBumpPtrAllocator<T> alloc;
   static int tag;
 };

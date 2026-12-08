@@ -11,6 +11,7 @@
 #include "CallGraphSort.h"
 #include "Config.h"
 #include "DLL.h"
+#include "DebugTypes.h"
 #include "InputFiles.h"
 #include "LLDMapFile.h"
 #include "MapFile.h"
@@ -24,6 +25,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/BinaryFormat/COFF.h"
+#include "llvm/DebugInfo/CodeView/TypeHashing.h"
 #include "llvm/DebugInfo/PDB/Native/RawTypes.h"
 #include "llvm/MC/StringTableBuilder.h"
 #include "llvm/Support/Endian.h"
@@ -31,6 +33,7 @@
 #include "llvm/Support/FormatAdapters.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/Parallel.h"
+#include "llvm/Support/Process.h"
 #include "llvm/Support/RandomNumberGenerator.h"
 #include "llvm/Support/TimeProfiler.h"
 #include "llvm/Support/xxhash.h"
@@ -592,7 +595,7 @@ bool Writer::createThunks(OutputSection *os, int margin) {
     MutableArrayRef<coff_relocation> newRelocs;
     if (originalRelocs.data() == curRelocs.data()) {
       newRelocs = MutableArrayRef(
-          bAlloc().Allocate<coff_relocation>(originalRelocs.size()),
+          ctx.relocAlloc.Allocate<coff_relocation>(originalRelocs.size()),
           originalRelocs.size());
     } else {
       newRelocs = MutableArrayRef(
@@ -837,6 +840,7 @@ void Writer::run() {
       writeHeader<pe32_header>();
     }
     writeSections();
+    checkpointMemory(ctx, "Output sections written");
     prepareLoadConfig();
     sortExceptionTables();
 
@@ -3179,7 +3183,83 @@ void Writer::prepareLoadConfig(SymbolTable &symtab, T *loadConfig) {
 #undef CHECK_ABSOLUTE
 }
 
+namespace {
+// The data structures measured by checkpointMemory().
+enum MemoryItem : unsigned {
+  ArenaItem,
+  BumpItem,
+  ReadInputItem,
+  SymbolMapItem,
+  ObjectListItem,
+  TypeHashItem,
+  GHashTableItem,
+  IndexMapItem,
+  TypeListItem,
+  MergedTypeItem,
+  NumMemoryItems
+};
+} // namespace
+
+static const char *const memoryItemNames[NumMemoryItems] = {
+    "make<> arenas",
+    "Bump allocators",
+    "Input files read into memory",
+    "Symbol maps",
+    "Chunk and symbol lists of objects",
+    "Type hashes",
+    "GHash table and its sorted cells",
+    "Type index maps",
+    "Type merging lists",
+    "Merged type records",
+};
+
+static SmallVector<uint64_t, 0> measureMemoryItems(COFFLinkerContext &ctx) {
+  SmallVector<uint64_t, 0> v(NumMemoryItems, 0);
+  for (const ArenaAllocStat &s : getArenaAllocStats())
+    v[ArenaItem] += s.totalMemory;
+  for (BumpPtrAllocator *a : {&ctx.globalSymbolAlloc, &ctx.pdbBuilderAlloc,
+                              &ctx.typeTableAlloc, &ctx.relocAlloc, &bAlloc()})
+    v[BumpItem] += a->getTotalMemory();
+  v[ReadInputItem] = ctx.driver.readInputBytes;
+  ctx.forEachSymtab([&](SymbolTable &symtab) {
+    v[SymbolMapItem] += symtab.getMapMemorySize();
+  });
+  for (ObjFile *file : ctx.objFileInstances)
+    v[ObjectListItem] += file->getListsMemorySize();
+  for (TpiSource *src : ctx.tpiSourceList) {
+    // Hashes loaded from .debug$H point into the input file.
+    if (src->ownedGHashes)
+      v[TypeHashItem] += src->ghashes.size() * sizeof(GloballyHashedType);
+    v[IndexMapItem] += src->indexMapStorage.capacity_in_bytes();
+    v[TypeListItem] +=
+        src->isItemIndex.getMemorySize() +
+        src->uniqueTypes.capacity() * sizeof(uint32_t) +
+        src->funcIdToType.capacity() * sizeof(src->funcIdToType.front());
+    for (const TpiSource::MergedInfo *m : {&src->mergedTpi, &src->mergedIpi})
+      v[MergedTypeItem] += m->recs.capacity() +
+                           m->recSizes.capacity() * sizeof(uint16_t) +
+                           m->recHashes.capacity() * sizeof(uint32_t);
+  }
+  v[GHashTableItem] = ctx.ghashTableBytes;
+  return v;
+}
+
+void lld::coff::checkpointMemory(COFFLinkerContext &ctx, StringRef name) {
+  if (!ctx.config.showSummary)
+    return;
+  COFFLinkerContext::MemoryCheckpoint cp;
+  cp.name = name;
+  if (std::optional<uint64_t> current = sys::Process::getCurrentMemory())
+    cp.current = *current;
+  if (std::optional<sys::ProcessStatistics> stats =
+          sys::Process::getStatistics())
+    cp.peak = stats->PeakMemory;
+  cp.items = measureMemoryItems(ctx);
+  ctx.memoryCheckpoints.push_back(std::move(cp));
+}
+
 void Writer::printSummary() {
+  checkpointMemory(ctx, "Link end");
   if (!ctx.config.showSummary)
     return;
 
@@ -3216,28 +3296,117 @@ void Writer::printSummary() {
   if (hasStats)
     stream << ctx.pdbStats->largeInputTypeRecs;
 
-  // The make<T>() arenas are only freed at teardown, so these sizes are also
-  // their peak sizes. Heap allocations (DenseMaps, the PDB builder, LTO, ...)
-  // are not itemized and only show up in the difference with the peak RSS.
+  // The make<T>() arenas and the bump allocators are only freed at teardown,
+  // so these sizes are also their peak sizes. Each group is printed as a total
+  // followed by its parts.
   stream << '\n'
          << center_justify("Memory usage", 80) << '\n'
          << std::string(80, '-') << '\n';
-  uint64_t totalArena = 0;
-  for (const ArenaAllocStat &s : getArenaAllocStats()) {
-    totalArena += s.totalMemory;
-    print(s.totalMemory, s.typeName.str() + " (" +
-                             std::to_string(s.objectSize) + " B/object)");
+  auto printPart = [&](uint64_t v, const Twine &s) {
+    print(v, "  " + s.str());
+  };
+
+  // The arenas, with the largest types; ten lines at most.
+  std::vector<ArenaAllocStat> arenas = getArenaAllocStats();
+  uint64_t arenaBytes = 0;
+  for (const ArenaAllocStat &s : arenas)
+    arenaBytes += s.totalMemory;
+  print(arenaBytes, "make<> arenas");
+  constexpr size_t maxArenaParts = 9;
+  size_t numShown =
+      arenas.size() <= maxArenaParts ? arenas.size() : maxArenaParts - 1;
+  uint64_t otherBytes = arenaBytes;
+  for (const ArenaAllocStat &s : ArrayRef(arenas).take_front(numShown)) {
+    otherBytes -= s.totalMemory;
+    printPart(s.totalMemory,
+              s.typeName + " (" + Twine(s.objectSize) + " B/object)");
   }
-  uint64_t bAllocBytes = bAlloc().getTotalMemory();
-  print(bAllocBytes, "Interned strings & misc (bAlloc)");
-  print(totalArena, "Total make<> arena memory");
-  uint64_t inputBufs = ctx.driver.totalMappedFileBytes;
-  print(inputBufs, "Input file buffers");
-  if (size_t peakRSS = getPeakRSS()) {
-    uint64_t accounted = totalArena + bAllocBytes + inputBufs;
-    print(peakRSS, "Peak working set, whole process (OS)");
-    if (peakRSS > accounted)
-      print(peakRSS - accounted, "Unaccounted (heap allocations, output)");
+  if (numShown < arenas.size())
+    printPart(otherBytes, Twine(arenas.size() - numShown) + " other types");
+
+  std::pair<uint64_t, StringRef> bumpAllocs[] = {
+      {ctx.globalSymbolAlloc.getTotalMemory(), "PDB global symbols"},
+      {ctx.pdbBuilderAlloc.getTotalMemory(), "PDB builder (MSF, DBI, GSI)"},
+      {ctx.typeTableAlloc.getTotalMemory(), "Type tables (/debug:noghash)"},
+      {ctx.relocAlloc.getTotalMemory(), "Rewritten relocations"},
+      {bAlloc().getTotalMemory(), "Strings & misc (bAlloc)"}};
+  uint64_t bumpBytes = 0;
+  for (auto &[bytes, name] : bumpAllocs)
+    bumpBytes += bytes;
+  print(bumpBytes, "Bump allocators");
+  for (auto &[bytes, name] : bumpAllocs)
+    printPart(bytes, name);
+
+  uint64_t mappedBytes = ctx.driver.mappedInputBytes;
+  uint64_t readBytes = ctx.driver.readInputBytes;
+  print(mappedBytes + readBytes, "Input files");
+  printPart(mappedBytes, "mapped");
+  printPart(readBytes, "read into memory");
+
+#ifdef _WIN32
+  // The commit charge: private memory, which mapped files are not.
+  StringRef memName = "private memory";
+  StringRef restName = "Unaccounted (heap)";
+#else
+  // The resident set, which includes resident pages of mapped files.
+  StringRef memName = "resident set";
+  StringRef restName = "Unaccounted (heap, resident file pages)";
+#endif
+  std::optional<sys::ProcessStatistics> stats = sys::Process::getStatistics();
+  if (stats && stats->PeakMemory) {
+    uint64_t peakBytes = stats->PeakMemory * 1024;
+    uint64_t startBytes = ctx.peakMemoryAtStart * 1024;
+    print(peakBytes, ("Peak " + memName + ", whole process").str());
+    print(startBytes, ("Peak " + memName + " before this link").str());
+    // The rest of the peak is memory that this link allocated and that is not
+    // tracked above. The tracked memory only grows during the link, so this is
+    // at most the untracked memory at the time of the peak. There is none when
+    // the peak was reached before this link, as when lld runs several times in
+    // one process.
+    uint64_t trackedBytes = startBytes + arenaBytes + bumpBytes + readBytes;
+    if (peakBytes > trackedBytes)
+      print(peakBytes - trackedBytes, restName);
+  }
+
+  // The memory of the process after each phase of the link, then what it is
+  // made of after the phase that left the most.
+  ArrayRef<COFFLinkerContext::MemoryCheckpoint> checkpoints =
+      ctx.memoryCheckpoints;
+  if (!checkpoints.empty() && checkpoints.front().current) {
+    auto num = [](int64_t v) { return formatv("{0:N}", v).str(); };
+    stream << '\n'
+           << center_justify("Memory by phase", 80) << '\n'
+           << std::string(80, '-') << '\n'
+           << formatv("{0,16} {1,16} {2,16}  {3}\n", "Now", "Change",
+                      "Peak so far", "After");
+    int64_t prev = checkpoints.front().current;
+    for (const COFFLinkerContext::MemoryCheckpoint &cp : checkpoints) {
+      int64_t cur = cp.current;
+      stream << formatv("{0,16} {1,16} {2,16}  {3}\n", num(cur * 1024),
+                        num((cur - prev) * 1024), num(cp.peak * 1024), cp.name);
+      prev = cur;
+    }
+
+    const COFFLinkerContext::MemoryCheckpoint &top =
+        *llvm::max_element(checkpoints, [](const auto &a, const auto &b) {
+          return a.current < b.current;
+        });
+    stream << '\n'
+           << center_justify("Memory after the phase that left the most", 80)
+           << '\n'
+           << std::string(80, '-') << '\n';
+    int64_t topBytes = top.current * 1024;
+    int64_t restBytes = topBytes;
+    print(topBytes, ("Current " + memName + " after " + top.name).str());
+    int64_t startBytes = checkpoints.front().current * 1024;
+    restBytes -= startBytes;
+    printPart(startBytes, "Before this link");
+    for (unsigned i = 0; i < NumMemoryItems; ++i) {
+      restBytes -= top.items[i];
+      printPart(top.items[i], memoryItemNames[i]);
+    }
+    if (restBytes > 0)
+      printPart(restBytes, restName);
   }
 
   Msg(ctx) << buffer;

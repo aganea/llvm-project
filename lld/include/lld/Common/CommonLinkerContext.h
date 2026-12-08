@@ -70,15 +70,9 @@ struct ArenaAllocStat {
 // Returns per-type arena memory usage for every make<T>() arena tracked by the
 // current context, sorted by descending totalMemory. Because these arenas are
 // never freed until link teardown, the reported sizes are also their peak
-// sizes. NOTE: raw heap/STL allocations (DenseMaps, std::vector, the PDB
-// builder, LTO) and thread-local arenas (makeThreadLocal) are NOT included.
+// sizes. Bump allocators such as bAlloc(), thread-local arenas
+// (makeThreadLocal) and heap allocations are not included.
 std::vector<ArenaAllocStat> getArenaAllocStats();
-
-// Returns the peak resident/working set of the whole process in bytes, as
-// reported by the OS (PeakWorkingSetSize on Windows, ru_maxrss elsewhere), or 0
-// if the platform does not provide it. Unlike getArenaAllocStats(), this is the
-// ground-truth high-water mark for all memory (arenas + heap + mmap + STL).
-size_t getPeakRSS();
 } // namespace lld
 
 #endif

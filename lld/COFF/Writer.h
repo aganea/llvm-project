@@ -22,6 +22,11 @@ class COFFLinkerContext;
 
 void writeResult(COFFLinkerContext &ctx);
 
+// For /summary: records the memory of the process and the sizes of the larger
+// data structures, after the phase of the link given by name. Does nothing
+// without /summary.
+void checkpointMemory(COFFLinkerContext &ctx, llvm::StringRef name);
+
 class PartialSection {
 public:
   PartialSection(StringRef n, uint32_t chars)

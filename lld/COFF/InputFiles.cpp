@@ -271,6 +271,14 @@ lld::coff::getArchiveMembers(COFFLinkerContext &ctx, Archive *file) {
   if (err)
     Fatal(ctx) << file->getFileName()
                << ": Archive::children failed: " << toString(std::move(err));
+
+  // The members of a thin archive are separate files, which the archive loaded
+  // into buffers of its own. Take ownership of them, as takeBuffer() does for
+  // other inputs, so that /summary counts them.
+  for (std::unique_ptr<MemoryBuffer> &mb : file->takeThinBuffers()) {
+    ctx.driver.countInputBuffer(*mb);
+    make<std::unique_ptr<MemoryBuffer>>(std::move(mb));
+  }
   return v;
 }
 

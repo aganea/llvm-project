@@ -12,6 +12,7 @@
 #include "InputFiles.h"
 #include "PDB.h"
 #include "TypeMerger.h"
+#include "Writer.h"
 #include "lld/Common/ErrorHandler.h"
 #include "lld/Common/Memory.h"
 #include "llvm/ADT/StringExtras.h"
@@ -1081,6 +1082,7 @@ void TypeMerger::mergeTypesWithGHash() {
     parallelForEach(objectSources,
                     [&](TpiSource *source) { source->loadGHashes(); });
   }
+  checkpointMemory(ctx, "Type hashes ready");
 
   llvm::TimeTraceScope timeScope("Merge types (GHASH)");
   ScopedTimer t2(ctx.mergeGHashTimer);
@@ -1102,6 +1104,7 @@ void TypeMerger::mergeTypesWithGHash() {
   tableSize =
       std::min(size_t(INT32_MAX) - TypeIndex::FirstNonSimpleIndex, tableSize);
   ghashState.table.init(static_cast<uint32_t>(tableSize));
+  ctx.ghashTableBytes = uint64_t(tableSize) * sizeof(GHashCell);
 
   // Insert ghashes in parallel. During concurrent insertion, we cannot observe
   // the contents of the hash table cell, but we can remember the insertion
@@ -1142,6 +1145,7 @@ void TypeMerger::mergeTypesWithGHash() {
       entries.push_back(cell);
   }
   parallelSort(entries, std::less<GHashCell>());
+  ctx.ghashTableBytes += entries.capacity() * sizeof(GHashCell);
   Log(ctx) << formatv(
       "ghash table load factor: {0:p} (size {1} / capacity {2})\n",
       tableSize ? double(entries.size()) / tableSize : 0, entries.size(),
@@ -1189,7 +1193,10 @@ void TypeMerger::mergeTypesWithGHash() {
     source->funcIdToType.clear();
   }
 
+  checkpointMemory(ctx, "Types merged");
   clearGHashes();
+  // The table and its sorted cells are freed on return.
+  ctx.ghashTableBytes = 0;
 }
 
 void TypeMerger::sortDependencies() {

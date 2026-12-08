@@ -1,0 +1,12 @@
+REQUIRES: system-windows || system-linux || system-darwin
+
+Check that /summary reports the peak memory of the process where the OS
+provides it, and the peak before the link. The rest of the peak is only printed
+when this link raised it, which is not the case for the later runs when lld
+runs more than once in the process (LLD_IN_TEST).
+
+RUN: lld-link %S/Inputs/precomp-a.obj %S/Inputs/precomp-b.obj %S/Inputs/precomp.obj /nodefaultlib /entry:main /out:%t.exe /summary | FileCheck %s
+
+CHECK:      {{[0-9,]+}}   read into memory
+CHECK-NEXT: {{[0-9,]+}} Peak [[NAME:private memory|resident set]], whole process
+CHECK-NEXT: {{[0-9,]+}} Peak [[NAME]] before this link

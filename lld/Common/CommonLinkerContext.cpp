@@ -9,24 +9,7 @@
 #include "lld/Common/CommonLinkerContext.h"
 #include "lld/Common/ErrorHandler.h"
 #include "lld/Common/Memory.h"
-
 #include "llvm/ADT/STLExtras.h"
-
-// Included after the LLVM headers so that <windows.h>'s macros cannot leak
-// into them.
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-// <psapi.h> must follow <windows.h>.
-#include <psapi.h>
-#elif defined(__unix__) || defined(__APPLE__)
-#include <sys/resource.h>
-#endif
 
 using namespace llvm;
 using namespace lld;
@@ -85,24 +68,4 @@ std::vector<ArenaAllocStat> lld::getArenaAllocStats() {
     return a.typeName < b.typeName;
   });
   return stats;
-}
-
-size_t lld::getPeakRSS() {
-#if defined(_WIN32)
-  PROCESS_MEMORY_COUNTERS pmc;
-  if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)))
-    return pmc.PeakWorkingSetSize;
-  return 0;
-#elif defined(__unix__) || defined(__APPLE__)
-  struct rusage ru;
-  if (getrusage(RUSAGE_SELF, &ru) != 0)
-    return 0;
-#if defined(__APPLE__)
-  return static_cast<size_t>(ru.ru_maxrss); // Darwin reports bytes.
-#else
-  return static_cast<size_t>(ru.ru_maxrss) * 1024; // Linux/BSD report kilobytes.
-#endif
-#else
-  return 0;
-#endif
 }

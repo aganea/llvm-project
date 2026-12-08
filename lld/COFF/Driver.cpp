@@ -39,6 +39,7 @@
 #include "llvm/Support/BinaryStreamReader.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/LEB128.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/Parallel.h"
@@ -234,7 +235,10 @@ void LinkerDriver::addFile(InputFile *file) {
     else
       cast<ObjFile>(file)->parseLazy();
   } else {
-    ctx.consumedInputsSize += file->mb.getBufferSize();
+    // Archives and PDBs are not object files. The members extracted from an
+    // archive are counted when they are added.
+    if (!isa<ArchiveFile, PDBInputFile>(file))
+      ctx.consumedInputsSize += file->mb.getBufferSize();
     file->parse();
     if (auto *f = dyn_cast<ObjFile>(file)) {
       ctx.objFileInstances.push_back(f);
@@ -275,9 +279,16 @@ void LinkerDriver::addFile(InputFile *file) {
   parseDirectives(file);
 }
 
+void LinkerDriver::countInputBuffer(const MemoryBuffer &mb) {
+  if (mb.getBufferKind() == MemoryBuffer::MemoryBuffer_MMap)
+    mappedInputBytes += mb.getBufferSize();
+  else
+    readInputBytes += mb.getBufferSize();
+}
+
 MemoryBufferRef LinkerDriver::takeBuffer(std::unique_ptr<MemoryBuffer> mb) {
   MemoryBufferRef mbref = *mb;
-  totalMappedFileBytes += mbref.getBufferSize();
+  countInputBuffer(*mb);
   make<std::unique_ptr<MemoryBuffer>>(std::move(mb)); // take ownership
 
   if (ctx.driver.tar)
@@ -1729,6 +1740,11 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     config->showTiming = true;
 
   config->showSummary = args.hasArg(OPT_summary);
+  if (config->showSummary)
+    if (std::optional<sys::ProcessStatistics> stats =
+            sys::Process::getStatistics())
+      ctx.peakMemoryAtStart = stats->PeakMemory;
+  checkpointMemory(ctx, "Link start");
   config->printSearchPaths = args.hasArg(OPT_print_search_paths);
 
   // Handle --version, which is an lld extension. This option is a bit odd
@@ -3063,6 +3079,7 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   }
 
   // Write the result.
+  checkpointMemory(ctx, "Inputs read and resolved");
   writeResult(ctx);
   // LTO cleanup may create time trace events. Wait for it to complete before
   // writing the time trace data.
@@ -3070,8 +3087,12 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   // Stop early so we can print the results.
   rootTimer.stop();
-  if (config->showTiming)
+  if (config->showTiming) {
+    // Give the timings a header like the sections of /summary above them.
+    if (config->showSummary)
+      Msg(ctx) << center_justify("Timings", 80) << '\n' << std::string(80, '-');
     ctx.rootTimer.print();
+  }
 
   // Clean up /linkreprofullpathrsp file
   reproFile.reset();

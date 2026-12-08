@@ -68,7 +68,8 @@ class PDBLinker {
 
 public:
   PDBLinker(COFFLinkerContext &ctx)
-      : builder(bAlloc()), tMerger(ctx, bAlloc()), ctx(ctx) {
+      : builder(ctx.pdbBuilderAlloc), tMerger(ctx, ctx.typeTableAlloc),
+        ctx(ctx) {
     // This isn't strictly necessary, but link.exe usually puts an empty string
     // as the first "valid" string in the string table, so we do the same in
     // order to maintain as much byte-for-byte compatibility as possible.
@@ -483,7 +484,8 @@ static bool symbolGoesInGlobalsStream(const CVSymbol &sym,
   }
 }
 
-static void addGlobalSymbol(pdb::GSIStreamBuilder &builder, uint16_t modIndex,
+static void addGlobalSymbol(pdb::GSIStreamBuilder &builder,
+                            BumpPtrAllocator &alloc, uint16_t modIndex,
                             unsigned symOffset,
                             std::vector<uint8_t> &symStorage) {
   CVSymbol sym{ArrayRef(symStorage)};
@@ -498,7 +500,7 @@ static void addGlobalSymbol(pdb::GSIStreamBuilder &builder, uint16_t modIndex,
   case SymbolKind::S_LPROCREF: {
     // sym is a temporary object, so we have to copy and reallocate the record
     // to stabilize it.
-    uint8_t *mem = bAlloc().Allocate<uint8_t>(sym.length());
+    uint8_t *mem = alloc.Allocate<uint8_t>(sym.length());
     memcpy(mem, sym.data().data(), sym.length());
     builder.addGlobalSymbol(CVSymbol(ArrayRef(mem, sym.length())));
     break;
@@ -515,7 +517,10 @@ static void addGlobalSymbol(pdb::GSIStreamBuilder &builder, uint16_t modIndex,
     ps.Name = getSymbolName(sym);
     ps.SumName = 0;
     ps.SymOffset = symOffset;
-    builder.addGlobalSymbol(ps);
+    // Serialize the record here rather than in the builder, so that all the
+    // global symbol records are in the same allocator.
+    builder.addGlobalSymbol(
+        SymbolSerializer::writeOneSymbol(ps, alloc, CodeViewContainer::Pdb));
     break;
   }
   default:
@@ -608,7 +613,7 @@ void PDBLinker::analyzeSymbolSubsection(
           storage.clear();
           writeSymbolRecord(debugChunk, sectionContents, sym, alignedSize,
                             nextRelocIndex, storage);
-          addGlobalSymbol(builder.getGsiBuilder(),
+          addGlobalSymbol(builder.getGsiBuilder(), ctx.globalSymbolAlloc,
                           file->moduleDBI->getModuleIndex(), moduleSymOffset,
                           storage);
 
@@ -1016,7 +1021,9 @@ static void warnUnusable(InputFile *f, Error e, bool shouldWarn) {
 
 // Allocate memory for a .debug$S / .debug$F section and relocate it.
 static ArrayRef<uint8_t> relocateDebugChunk(SectionChunk &debugChunk) {
-  uint8_t *buffer = bAlloc().Allocate<uint8_t>(debugChunk.getSize());
+  uint8_t *buffer =
+      debugChunk.file->symtab.ctx.pdbBuilderAlloc.Allocate<uint8_t>(
+          debugChunk.getSize());
   assert(debugChunk.getOutputSectionIdx() == 0 &&
          "debug sections should not be in output sections");
   debugChunk.writeTo(buffer);
@@ -1165,8 +1172,10 @@ void PDBLinker::addObjectsToPDB() {
     tMerger.sortDependencies();
 
     // Merge type information from input files using global type hashing.
-    if (ctx.config.debugGHashes)
+    if (ctx.config.debugGHashes) {
       tMerger.mergeTypesWithGHash();
+      checkpointMemory(ctx, "Type hashes freed");
+    }
 
     // Merge dependencies and then regular objects.
     {
@@ -1179,6 +1188,7 @@ void PDBLinker::addObjectsToPDB() {
       for (TpiSource *source : tMerger.objectSources)
         addDebug(source);
     }
+    checkpointMemory(ctx, "Symbols merged");
 
     builder.getStringTableBuilder().setStrings(pdbStrTab);
   }
@@ -1321,6 +1331,7 @@ void PDBLinker::addNatvisFiles() {
     std::unique_ptr<MemoryBuffer> data = std::move(*dataOrErr);
 
     // Can't use takeBuffer() here since addInjectedSource() takes ownership.
+    ctx.driver.countInputBuffer(*data);
     if (ctx.driver.tar)
       ctx.driver.tar->append(relativeToRoot(data->getBufferIdentifier()),
                              data->getBuffer());
@@ -1621,6 +1632,7 @@ void lld::coff::createPDB(COFFLinkerContext &ctx,
     pdb.addNatvisFiles();
     pdb.addNamedStreams();
     pdb.addPublicsToPDB();
+    checkpointMemory(ctx, "PDB built");
 
     {
       llvm::TimeTraceScope timeScope("Commit PDB file to disk");
@@ -1629,6 +1641,7 @@ void lld::coff::createPDB(COFFLinkerContext &ctx,
       pdb.commit(&guid);
       memcpy(&buildId->PDB70.Signature, &guid, 16);
     }
+    checkpointMemory(ctx, "PDB written");
 
     pdb.collectStats();
     t1.stop();
@@ -1640,6 +1653,7 @@ void lld::coff::createPDB(COFFLinkerContext &ctx,
   // Manually end this profile point to measure ~PDBLinker().
   if (getTimeTraceProfilerInstance() != nullptr)
     timeTraceProfilerEnd();
+  checkpointMemory(ctx, "PDB linker freed");
 }
 
 void PDBLinker::initialize(llvm::codeview::DebugInfo *buildId) {
@@ -1863,7 +1877,7 @@ void PDBLinker::addFixupSubstream() {
   ArrayRef<uint8_t> data;
   if (!records.empty()) {
     // DbiStreamBuilder retains the buffer until commit().
-    auto storage = ArrayRef(records).copy(bAlloc());
+    auto storage = ArrayRef(records).copy(ctx.pdbBuilderAlloc);
     data = ArrayRef(reinterpret_cast<const uint8_t *>(storage.data()),
                     storage.size() * sizeof(FixupRecord));
   }
