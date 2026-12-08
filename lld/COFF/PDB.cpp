@@ -497,14 +497,11 @@ static void addGlobalSymbol(pdb::GSIStreamBuilder &builder,
   case SymbolKind::S_LTHREAD32:
   case SymbolKind::S_LDATA32:
   case SymbolKind::S_PROCREF:
-  case SymbolKind::S_LPROCREF: {
-    // sym is a temporary object, so we have to copy and reallocate the record
-    // to stabilize it.
-    uint8_t *mem = alloc.Allocate<uint8_t>(sym.length());
-    memcpy(mem, sym.data().data(), sym.length());
-    builder.addGlobalSymbol(CVSymbol(ArrayRef(mem, sym.length())));
+  case SymbolKind::S_LPROCREF:
+    // sym is a temporary object. The builder copies the record into alloc to
+    // stabilize it, unless it is a duplicate that it drops.
+    builder.addGlobalSymbol(sym, alloc);
     break;
-  }
   case SymbolKind::S_GPROC32:
   case SymbolKind::S_LPROC32: {
     SymbolRecordKind k = SymbolRecordKind::ProcRefSym;

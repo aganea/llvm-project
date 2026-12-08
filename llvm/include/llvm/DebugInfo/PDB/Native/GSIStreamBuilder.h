@@ -14,6 +14,7 @@
 #include "llvm/DebugInfo/CodeView/CodeView.h"
 #include "llvm/DebugInfo/PDB/Native/GlobalsStream.h"
 #include "llvm/DebugInfo/PDB/Native/RawConstants.h"
+#include "llvm/Support/Allocator.h"
 #include "llvm/Support/BinaryStreamRef.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/Error.h"
@@ -72,6 +73,12 @@ public:
   // Add a pre-serialized global symbol record. The caller must ensure that the
   // symbol data remains alive until the global stream is committed to disk.
   LLVM_ABI void addGlobalSymbol(const codeview::CVSymbol &Sym);
+
+  // Add a copy of a serialized global symbol record, allocated in Alloc, which
+  // must stay alive until the global stream is committed to disk. Duplicate
+  // typedefs and constants are dropped without being copied.
+  LLVM_ABI void addGlobalSymbol(const codeview::CVSymbol &Sym,
+                                BumpPtrAllocator &Alloc);
 
 private:
   void finalizePublicBuckets();
