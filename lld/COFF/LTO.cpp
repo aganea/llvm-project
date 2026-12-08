@@ -27,6 +27,7 @@
 #include "llvm/Support/Caching.h"
 #include "llvm/Support/CodeGen.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Process.h"
 #include "llvm/Support/TimeProfiler.h"
 #include "llvm/Support/raw_ostream.h"
 #include <cstddef>
@@ -162,11 +163,16 @@ BitcodeCompiler::BitcodeCompiler(COFFLinkerContext &c) : ctx(c) {
         !ctx.config.saveTempsArgs.empty());
 }
 
-BitcodeCompiler::~BitcodeCompiler() = default;
+BitcodeCompiler::~BitcodeCompiler() {
+  if (ltoObjCleanup.joinable())
+    ltoObjCleanup.join();
+}
 
 void BitcodeCompiler::waitForLTOCleanup() {
   if (ltoObj)
     ltoObj->waitForCleanup();
+  if (ltoObjCleanup.joinable())
+    ltoObjCleanup.join();
 }
 
 static void undefine(Symbol *s) { replaceSymbol<Undefined>(s, s->getName()); }
@@ -222,6 +228,17 @@ std::vector<InputFile *> BitcodeCompiler::compile() {
                              createAddBufferFn(files, file_names),
                              !ctx.config.dtltoDistributor.empty()));
 
+  // Each ThinLTO backend frees about a module's worth of memory when it is
+  // done. With rpmalloc, most of it would stay in the allocator's global cache,
+  // whose default limit adds up to tens of GB. Lowering the limit while the
+  // backends run saved 5 to 11 GB of peak memory on a large link, at no cost
+  // in time. The rest of the link gets the default back once the LTO state is
+  // freed too, so that this memory also goes back to the system.
+  unsigned cacheMultiplier = sys::Process::setAllocatorGlobalCacheMultiplier(2);
+  auto restoreCacheMultiplier = [cacheMultiplier] {
+    if (cacheMultiplier)
+      sys::Process::setAllocatorGlobalCacheMultiplier(cacheMultiplier);
+  };
   checkError(ltoObj->run(
       [&](size_t task, const Twine &moduleName) {
         buf[task].first = moduleName.str();
@@ -242,6 +259,7 @@ std::vector<InputFile *> BitcodeCompiler::compile() {
   // files. After that, we exit from linker and ThinLTO backend runs in a
   // distributed environment.
   if (ctx.config.thinLTOIndexOnly) {
+    restoreCacheMultiplier();
     if (!ctx.config.ltoObjPath.empty())
       saveBuffer(buf[0].second, ctx.config.ltoObjPath);
     if (indexFile)
@@ -251,6 +269,19 @@ std::vector<InputFile *> BitcodeCompiler::compile() {
 
   if (!ctx.config.ltoCache.empty())
     check(pruneCache(ctx.config.ltoCache, ctx.config.ltoCachePolicy, files));
+
+  // The LTO object now mostly holds the combined summary index, which can take
+  // several GB and is no longer needed: free it on another thread while the
+  // link goes on. waitForLTOCleanup() waits for it. A DTLTO object may still
+  // have asynchronous cleanup to do, so keep it.
+  if (ctx.config.dtltoDistributor.empty())
+    ltoObjCleanup = std::thread(
+        [obj = std::move(ltoObj), restoreCacheMultiplier]() mutable {
+          obj.reset();
+          restoreCacheMultiplier();
+        });
+  else
+    restoreCacheMultiplier();
 
   std::vector<InputFile *> ret;
   bool emitASM = ctx.config.emit == EmitKind::ASM;
