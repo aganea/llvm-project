@@ -44,8 +44,12 @@ public:
   }
 
   /// Use global hashes to eliminate duplicate types and identify unique type
-  /// indices in each TpiSource.
-  void mergeTypesWithGHash();
+  /// indices in each TpiSource. If \p emitMergedTypes is given, it is called
+  /// for each source once its merged records are complete, in the order of
+  /// tpiSourceList (that of the type indices), from any thread but never
+  /// concurrently, so that it can write them to the PDB and free them.
+  void mergeTypesWithGHash(
+      llvm::function_ref<void(TpiSource *)> emitMergedTypes = nullptr);
 
   /// Map from PDB function id type indexes to PDB function type indexes.
   /// Populated after mergeTypesWithGHash.

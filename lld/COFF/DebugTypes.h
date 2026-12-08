@@ -66,6 +66,9 @@ public:
   // Remap a type index in place.
   bool remapTypeIndex(TypeIndex &ti, llvm::codeview::TiRefKind refKind) const;
 
+  /// Free the index map once nothing will remap type indices of this source.
+  void releaseIndexMap();
+
 protected:
   void remapRecord(MutableArrayRef<uint8_t> rec,
                    ArrayRef<llvm::codeview::TiReference> typeRefs);

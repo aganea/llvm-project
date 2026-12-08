@@ -46,10 +46,14 @@
 #include "llvm/Support/CRC.h"
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/Parallel.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/ScopedPrinter.h"
+#include "llvm/Support/ThreadPool.h"
 #include "llvm/Support/TimeProfiler.h"
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <optional>
 
 using namespace llvm;
@@ -62,6 +66,44 @@ using llvm::pdb::StringTableFixup;
 
 namespace {
 class DebugSHandler;
+
+/// Writes the module symbol streams of a streamed PDB file
+/// (msf::MSFBuilder::beginStreaming()) as the objects are merged. The streams
+/// get their blocks in the order they are added, so that the file does not
+/// depend on thread timing, and are then serialized and written on worker
+/// threads, which also free what they are built from.
+class ModuleStreamWriter {
+public:
+  /// add() writes the stream itself in single-threaded links, and unless
+  /// \p inBackground: without ghashes, merging the next objects' types changes
+  /// the ID table that serializing a stream reads.
+  ModuleStreamWriter(COFFLinkerContext &ctx, bool inBackground);
+  /// Waits until every stream is written.
+  ~ModuleStreamWriter();
+
+  /// Write the module stream of \p source, whose symbols are merged.
+  void add(TpiSource *source);
+
+private:
+  void write(TpiSource *source);
+
+  COFFLinkerContext &ctx;
+  // At most this many streams are added but not yet written, since their
+  // objects hold memory until then.
+  size_t maxPending = 0;
+  size_t added = 0;
+
+  std::mutex mu;
+  std::condition_variable writtenCV;
+  size_t written = 0; // Guarded by mu.
+  // Buffers to serialize the streams into, which the allocator would keep
+  // around if threads freed buffers that other threads allocated.
+  std::vector<std::vector<uint8_t>> freeBuffers; // Guarded by mu.
+  static constexpr size_t maxReusedBuffer = 4 << 20;
+
+  // Declared last, so that it is destroyed, waiting for the tasks, first.
+  std::optional<DefaultThreadPool> tasks;
+};
 
 class PDBLinker {
   friend DebugSHandler;
@@ -163,6 +205,9 @@ private:
   llvm::SmallString<128> nativePath;
 
   llvm::SmallString<128> cwd;
+
+  /// Set while objects are merged into a streamed PDB file.
+  std::optional<ModuleStreamWriter> moduleStreamWriter;
 };
 
 /// Represents an unrelocated DEBUG_S_FRAMEDATA subsection.
@@ -1069,6 +1114,76 @@ void PDBLinker::addDebugSymbols(TpiSource *source) {
 
   // Do any post-processing now that all .debug$S sections have been processed.
   dsh.finish();
+
+  // The module stream is complete: write it now, while the .debug$S pages are
+  // still resident, rather than keeping what it is made of until commit.
+  if (moduleStreamWriter)
+    moduleStreamWriter->add(source);
+}
+
+ModuleStreamWriter::ModuleStreamWriter(COFFLinkerContext &ctx,
+                                       bool inBackground)
+    : ctx(ctx) {
+  // Writing the streams takes less time than merging the objects, so a couple
+  // of threads keep up. More would only hold more memory: each thread's
+  // allocator caches what the thread frees.
+  unsigned threads =
+      std::min(2u, parallel::strategy.compute_thread_count() - 1);
+  maxPending = 4 * threads;
+  if (inBackground && threads)
+    tasks.emplace(hardware_concurrency(threads));
+}
+
+ModuleStreamWriter::~ModuleStreamWriter() {
+  if (tasks)
+    tasks->wait();
+  tasks.reset();
+  assert(written == added && "module streams left unwritten");
+}
+
+void ModuleStreamWriter::add(TpiSource *source) {
+  if (Error e = source->file->moduleDBI->reserveSymbolStream())
+    Fatal(ctx) << "failed to write the PDB: " << std::move(e);
+  ++added;
+  if (!tasks) {
+    write(source);
+    return;
+  }
+  {
+    std::unique_lock<std::mutex> lock(mu);
+    writtenCV.wait(lock, [&] { return added - written <= maxPending; });
+  }
+  tasks->async([this, source] { write(source); });
+}
+
+void ModuleStreamWriter::write(TpiSource *source) {
+  llvm::TimeTraceScope timeScope("Write module stream");
+  std::vector<uint8_t> buffer;
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    if (!freeBuffers.empty()) {
+      buffer = std::move(freeBuffers.back());
+      freeBuffers.pop_back();
+    }
+  }
+  if (Error e = source->file->moduleDBI->writeSymbolStreamEarly(buffer))
+    Fatal(ctx) << "failed to write the PDB: " << std::move(e);
+  // Only this object's symbols used its index map, unless it is a /Yc object
+  // whose map the /Yu objects copy from when they are merged without ghashes.
+  // Objects using a type server borrow the server's map.
+  if (source->kind == TpiSource::Regular || source->kind == TpiSource::UsingPCH)
+    source->releaseIndexMap();
+  // Large buffers are not kept: the allocator gives their memory back to the
+  // OS when they are freed, and keeping them would hold the memory of the
+  // largest streams until the end.
+  if (buffer.capacity() > maxReusedBuffer)
+    buffer = {};
+
+  std::lock_guard<std::mutex> lock(mu);
+  if (buffer.capacity())
+    freeBuffers.push_back(std::move(buffer));
+  ++written;
+  writtenCV.notify_one();
 }
 
 // Add a module descriptor for every object file. We need to put an absolute
@@ -1170,11 +1285,30 @@ void PDBLinker::addObjectsToPDB() {
 
     // Merge type information from input files using global type hashing.
     if (ctx.config.debugGHashes) {
-      tMerger.mergeTypesWithGHash();
+      if (builder.getMsfBuilder().isStreaming()) {
+        // Write each source's merged records to the TPI and IPI streams as
+        // soon as they are complete, instead of keeping them until commit.
+        builder.getTpiBuilder().setVersionHeader(pdb::PdbTpiV80);
+        builder.getIpiBuilder().setVersionHeader(pdb::PdbTpiV80);
+        tMerger.mergeTypesWithGHash([&](TpiSource *source) {
+          auto write = [&](pdb::TpiStreamBuilder &b, TpiSource::MergedInfo &m) {
+            if (Error e =
+                    b.writeTypeRecordsEarly(m.recs, m.recSizes, m.recHashes))
+              Fatal(ctx) << "failed to write the PDB: " << std::move(e);
+            m = {};
+          };
+          write(builder.getTpiBuilder(), source->mergedTpi);
+          write(builder.getIpiBuilder(), source->mergedIpi);
+        });
+      } else {
+        tMerger.mergeTypesWithGHash();
+      }
       checkpointMemory(ctx, "Type hashes freed");
     }
 
     // Merge dependencies and then regular objects.
+    if (builder.getMsfBuilder().isStreaming())
+      moduleStreamWriter.emplace(ctx, /*inBackground=*/ctx.config.debugGHashes);
     {
       llvm::TimeTraceScope timeScope("Merge debug info (dependencies)");
       for (TpiSource *source : tMerger.dependencySources)
@@ -1184,6 +1318,10 @@ void PDBLinker::addObjectsToPDB() {
       llvm::TimeTraceScope timeScope("Merge debug info (objects)");
       for (TpiSource *source : tMerger.objectSources)
         addDebug(source);
+    }
+    {
+      llvm::TimeTraceScope timeScope("Wait for module streams");
+      moduleStreamWriter.reset();
     }
     checkpointMemory(ctx, "Symbols merged");
 
@@ -1666,6 +1804,10 @@ void PDBLinker::initialize(llvm::codeview::DebugInfo *buildId) {
   // PDB, TPI, DBI and IPI.
   for (int i = 0; i < (int)pdb::kSpecialStreamCount; ++i)
     exitOnErr(builder.getMsfBuilder().addStream(0));
+
+  // Create the file now, so that streams are written to it as soon as they
+  // are complete. If that is not possible, everything is written at commit.
+  consumeError(builder.getMsfBuilder().beginStreaming(ctx.config.pdbPath));
 
   // Add an Info stream.
   auto &infoBuilder = builder.getInfoBuilder();

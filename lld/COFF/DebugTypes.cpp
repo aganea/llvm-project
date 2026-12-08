@@ -31,6 +31,7 @@
 #include "llvm/Support/Path.h"
 #include "llvm/Support/TimeProfiler.h"
 #include <cmath>
+#include <mutex>
 
 using namespace llvm;
 using namespace llvm::codeview;
@@ -224,6 +225,14 @@ bool TpiSource::remapTypeIndex(TypeIndex &ti, TiRefKind refKind) const {
     return false;
   ti = tpiOrIpiMap[ti.toArrayIndex()];
   return true;
+}
+
+void TpiSource::releaseIndexMap() {
+  tpiMap = {};
+  ipiMap = {};
+  // Clearing a SmallVector, or assigning an empty one to it, keeps its buffer.
+  indexMapStorage.~SmallVector();
+  new (&indexMapStorage) SmallVector<TypeIndex, 0>();
 }
 
 void TpiSource::remapRecord(MutableArrayRef<uint8_t> rec,
@@ -1173,7 +1182,8 @@ static void dontNeedTypeInputs(COFFLinkerContext &ctx, TpiSource *source,
       ctx.driver.dontNeedInput(*debugH);
 }
 
-void TypeMerger::mergeTypesWithGHash() {
+void TypeMerger::mergeTypesWithGHash(
+    function_ref<void(TpiSource *)> emitMergedTypes) {
   ctx.driver.sortInputBuffers();
 
   // Load ghashes. Do type servers and PCH objects first.
@@ -1326,10 +1336,53 @@ void TypeMerger::mergeTypesWithGHash() {
   // In parallel, remap all types.
   for (TpiSource *source : dependencySources)
     source->remapTpiWithGHashes(&ghashState);
-  parallelForEach(objectSources, [&](TpiSource *source) {
-    source->remapTpiWithGHashes(&ghashState);
-    dontNeedTypeInputs(ctx, source, /*andGHashes=*/true);
-  });
+  if (!emitMergedTypes) {
+    parallelForEach(objectSources, [&](TpiSource *source) {
+      source->remapTpiWithGHashes(&ghashState);
+      dontNeedTypeInputs(ctx, source, /*andGHashes=*/true);
+    });
+  } else {
+    // Emit each source's records as soon as it and all the sources before it
+    // are remapped, so that only the sources finished out of order hold
+    // merged records. Workers take sources in order, so that is about one
+    // source per thread.
+    for (TpiSource *source : dependencySources)
+      emitMergedTypes(source);
+    size_t n = objectSources.size();
+    std::vector<uint8_t> done(n);
+    size_t emitted = 0;
+    bool emitting = false;
+    std::mutex mu;
+    auto finish = [&](size_t i) {
+      std::unique_lock<std::mutex> lock(mu);
+      done[i] = 1;
+      // One thread at a time emits, without holding the lock, while the
+      // others go on remapping.
+      if (emitting)
+        return;
+      emitting = true;
+      while (emitted < n && done[emitted]) {
+        size_t end = emitted;
+        while (end < n && done[end])
+          ++end;
+        lock.unlock();
+        for (size_t j = emitted; j < end; ++j)
+          emitMergedTypes(objectSources[j]);
+        lock.lock();
+        emitted = end;
+      }
+      emitting = false;
+    };
+    std::atomic<size_t> next{0};
+    parallelFor(0, parallel::strategy.compute_thread_count(), [&](size_t) {
+      for (size_t i = next++; i < n; i = next++) {
+        objectSources[i]->remapTpiWithGHashes(&ghashState);
+        dontNeedTypeInputs(ctx, objectSources[i], /*andGHashes=*/true);
+        finish(i);
+      }
+    });
+    assert(emitted == n && "sources left unemitted");
+  }
   for (TpiSource *source : dependencySources)
     dontNeedTypeInputs(ctx, source, /*andGHashes=*/true);
 
