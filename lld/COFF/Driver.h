@@ -117,9 +117,18 @@ public:
   // resources. Members of regular archives are ranges of the archive's buffer.
   std::vector<std::unique_ptr<MemoryBuffer>> memoryBuffers;
 
+  // Hint that the pages within `data`, part of an input buffer, are not needed
+  // for now: see MemoryBuffer::dontNeedIfMmap(). Thread-safe, but requires a
+  // call to sortInputBuffers() after the last input buffer was added.
+  void dontNeedInput(ArrayRef<uint8_t> data) const;
+  void sortInputBuffers();
+
   void pullArm64ECIcallHelper();
 
 private:
+  // memoryBuffers sorted by address, for dontNeedInput().
+  std::vector<MemoryBuffer *> buffersByAddress;
+
   // Searches a file from search paths.
   std::optional<StringRef> findFileIfNew(StringRef filename);
   std::optional<StringRef> findLibIfNew(StringRef filename);

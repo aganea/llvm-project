@@ -1159,15 +1159,35 @@ TypeMerger::TypeMerger(COFFLinkerContext &c, llvm::BumpPtrAllocator &alloc)
 
 TypeMerger::~TypeMerger() = default;
 
+// In large links, the type records and their ghashes make up most of the
+// input bytes, and they are not read after type merging. Let the OS drop their
+// pages from memory as soon as they are not needed for a while: this lowers
+// the peak working set or resident set of the link by more than half.
+static void dontNeedTypeInputs(COFFLinkerContext &ctx, TpiSource *source,
+                               bool andGHashes) {
+  if (!source->file)
+    return;
+  ctx.driver.dontNeedInput(source->file->debugTypes);
+  if (andGHashes)
+    if (std::optional<ArrayRef<uint8_t>> debugH = getDebugH(source->file))
+      ctx.driver.dontNeedInput(*debugH);
+}
+
 void TypeMerger::mergeTypesWithGHash() {
+  ctx.driver.sortInputBuffers();
+
   // Load ghashes. Do type servers and PCH objects first.
   {
     llvm::TimeTraceScope timeScope("Load GHASHes");
     ScopedTimer t1(ctx.loadGHashTimer);
     parallelForEach(dependencySources,
                     [&](TpiSource *source) { source->loadGHashes(); });
-    parallelForEach(objectSources,
-                    [&](TpiSource *source) { source->loadGHashes(); });
+    parallelForEach(objectSources, [&](TpiSource *source) {
+      source->loadGHashes();
+      // The type records are only read again by remapTpiWithGHashes(), one
+      // object at a time.
+      dontNeedTypeInputs(ctx, source, /*andGHashes=*/false);
+    });
   }
   checkpointMemory(ctx, "Type hashes ready");
 
@@ -1308,7 +1328,10 @@ void TypeMerger::mergeTypesWithGHash() {
     source->remapTpiWithGHashes(&ghashState);
   parallelForEach(objectSources, [&](TpiSource *source) {
     source->remapTpiWithGHashes(&ghashState);
+    dontNeedTypeInputs(ctx, source, /*andGHashes=*/true);
   });
+  for (TpiSource *source : dependencySources)
+    dontNeedTypeInputs(ctx, source, /*andGHashes=*/true);
 
   // Build a global map of from function ID to function type.
   for (TpiSource *source : ctx.tpiSourceList) {
