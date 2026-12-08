@@ -60,7 +60,9 @@ struct ProcessInfo {
 struct ProcessStatistics {
   std::chrono::microseconds TotalTime;
   std::chrono::microseconds UserTime;
-  uint64_t PeakMemory = 0; ///< Maximum resident set size in KiB.
+  /// Peak memory in KiB: the maximum resident set size, or on Windows the
+  /// peak commit charge (private memory, excluding mapped files).
+  uint64_t PeakMemory = 0;
 };
 
 /// Find the first executable file \p Name in \p Paths.
