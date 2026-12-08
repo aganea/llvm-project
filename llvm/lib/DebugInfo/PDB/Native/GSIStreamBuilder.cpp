@@ -374,6 +374,19 @@ void GSIStreamBuilder::addGlobalSymbol(const codeview::CVSymbol &Symbol) {
   Globals.push_back(Symbol);
 }
 
+void GSIStreamBuilder::addGlobalSymbol(const codeview::CVSymbol &Symbol,
+                                       BumpPtrAllocator &Alloc) {
+  // Look up typedefs and constants before copying them: most are duplicates.
+  bool Dedup = Symbol.kind() == S_UDT || Symbol.kind() == S_CONSTANT;
+  if (Dedup && GlobalsSeen.contains(Symbol))
+    return;
+  CVSymbol Copy(Symbol.data().copy(Alloc));
+  if (Dedup)
+    GlobalsSeen.insert(Copy);
+  GSH->RecordByteSize += Copy.length();
+  Globals.push_back(Copy);
+}
+
 // Serialize each public and write it.
 static Error writePublics(BinaryStreamWriter &Writer,
                           ArrayRef<BulkPublic> Publics) {
