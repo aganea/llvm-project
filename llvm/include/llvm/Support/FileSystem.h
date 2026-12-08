@@ -1377,7 +1377,7 @@ private:
   }
 
   LLVM_ABI void unmapImpl();
-  LLVM_ABI void dontNeedImpl();
+  LLVM_ABI void dontNeedImpl(size_t Offset, size_t Len);
   LLVM_ABI void willNeedImpl();
   LLVM_ABI void randomAccessImpl();
 
@@ -1411,7 +1411,14 @@ public:
     unmapImpl();
     copyFrom(mapped_file_region());
   }
-  void dontNeed() { dontNeedImpl(); }
+  /// Hint that the mapping is not needed for now. On some systems, its pages
+  /// leave the process's working set or resident set; they stay mapped, and
+  /// are read again from the file when accessed. Only for read-only mappings.
+  void dontNeed() { dontNeed(0, Size); }
+  /// Same as dontNeed(), for the whole pages within [Offset, Offset + Len)
+  /// of the mapping. A range that reaches the end of the mapping includes its
+  /// last page.
+  LLVM_ABI void dontNeed(size_t Offset, size_t Len);
   void willNeed() { willNeedImpl(); }
   void randomAccess() { randomAccessImpl(); }
 

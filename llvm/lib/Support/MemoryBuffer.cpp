@@ -248,6 +248,13 @@ public:
   }
 
   void dontNeedIfMmap() override { MFR.dontNeed(); }
+  void dontNeedIfMmap(size_t Offset, size_t Len) override {
+    // The mapping can start before the buffer, and ends where it ends.
+    if (Offset >= getBufferSize())
+      return;
+    MFR.dontNeed(getBufferStart() - MFR.const_data() + Offset,
+                 std::min(Len, getBufferSize() - Offset));
+  }
   void willNeedIfMmap() override { MFR.willNeed(); }
   void randomAccessIfMmap() override { MFR.randomAccess(); }
 };
