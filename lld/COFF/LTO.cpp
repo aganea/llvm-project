@@ -293,6 +293,12 @@ std::vector<InputFile *> BitcodeCompiler::compile() {
       saveBuffer(buf[i].second, ltoObjName);
     if (!emitASM)
       ret.push_back(ObjFile::create(ctx, MemoryBufferRef(objBuf, ltoObjName)));
+    // Native objects from the cache or from DTLTO are mapped files. Like the
+    // input files, let the driver own them, so that their type records can be
+    // dropped from memory once merged, and they are released in parallel
+    // before exiting.
+    if (files[i])
+      ctx.driver.memoryBuffers.push_back(std::move(files[i]));
   }
 
   return ret;
