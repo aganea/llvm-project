@@ -78,7 +78,26 @@ size_t Process::GetMallocUsage() {
 }
 
 std::optional<ProcessStatistics> Process::getStatistics() {
-  return std::nullopt;
+  // Same measurements as sys::Wait reports for a child process.
+  FILETIME CreationTime, ExitTime, KernelTime, UserTime;
+  PROCESS_MEMORY_COUNTERS MemInfo;
+  if (!GetProcessTimes(GetCurrentProcess(), &CreationTime, &ExitTime,
+                       &KernelTime, &UserTime) ||
+      !GetProcessMemoryInfo(GetCurrentProcess(), &MemInfo, sizeof(MemInfo)))
+    return std::nullopt;
+  auto UserT = std::chrono::duration_cast<std::chrono::microseconds>(
+      toDuration(UserTime));
+  auto KernelT = std::chrono::duration_cast<std::chrono::microseconds>(
+      toDuration(KernelTime));
+  uint64_t PeakMemory = MemInfo.PeakPagefileUsage / 1024;
+  return ProcessStatistics{UserT + KernelT, UserT, PeakMemory};
+}
+
+std::optional<uint64_t> Process::getCurrentMemory() {
+  PROCESS_MEMORY_COUNTERS MemInfo;
+  if (!GetProcessMemoryInfo(GetCurrentProcess(), &MemInfo, sizeof(MemInfo)))
+    return std::nullopt;
+  return MemInfo.PagefileUsage / 1024;
 }
 
 void Process::GetTimeUsage(TimePoint<> &elapsed,

@@ -79,6 +79,10 @@ public:
   /// sys::Wait reports for a child, or std::nullopt where unsupported.
   LLVM_ABI static std::optional<ProcessStatistics> getStatistics();
 
+  /// Return the memory this process uses now, in KiB, measured as
+  /// ProcessStatistics::PeakMemory is, or std::nullopt where unsupported.
+  LLVM_ABI static std::optional<uint64_t> getCurrentMemory();
+
   /// This static function will set \p user_time to the amount of CPU time
   /// spent in user (non-kernel) mode and \p sys_time to the amount of CPU
   /// time spent in system (kernel) mode.  If the operating system does not

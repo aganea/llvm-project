@@ -130,6 +130,20 @@ std::optional<ProcessStatistics> Process::getStatistics() {
   return std::nullopt;
 }
 
+std::optional<uint64_t> Process::getCurrentMemory() {
+#if defined(__linux__)
+  // The second field is the resident set size, in pages.
+  if (FILE *F = ::fopen("/proc/self/statm", "r")) {
+    unsigned long long Size, Resident;
+    int N = ::fscanf(F, "%llu %llu", &Size, &Resident);
+    ::fclose(F);
+    if (N == 2)
+      return Resident * getPageSizeEstimate() / 1024;
+  }
+#endif
+  return std::nullopt;
+}
+
 void Process::GetTimeUsage(TimePoint<> &elapsed,
                            std::chrono::nanoseconds &user_time,
                            std::chrono::nanoseconds &sys_time) {
