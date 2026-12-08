@@ -12,7 +12,9 @@
 #include "llvm/TargetParser/Triple.h"
 #include "gtest/gtest.h"
 #include <chrono>
+#include <memory>
 #include <optional>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -55,6 +57,30 @@ TEST(ProcessTest, GetStatistics) {
   EXPECT_GT(Stats->UserTime.count(), 0);
   EXPECT_GE(Stats->TotalTime, Stats->UserTime);
 #endif
+}
+
+TEST(ProcessTest, AllocatorGlobalCacheMultiplier) {
+  unsigned Default = Process::setAllocatorGlobalCacheMultiplier(0);
+  // Without rpmalloc, nothing happens and 0 comes back.
+  if (Default == 0)
+    return;
+  EXPECT_EQ(Default, 8u);
+  // Allocate and free enough large blocks from several threads that some
+  // spans overflow the thread caches into the (disabled) global cache.
+  auto Churn = [] {
+    std::vector<std::unique_ptr<char[]>> Blocks;
+    for (int I = 0; I < 256; ++I)
+      Blocks.emplace_back(new char[256 * 1024]);
+  };
+  std::vector<std::thread> Threads;
+  for (int I = 0; I < 4; ++I)
+    Threads.emplace_back(Churn);
+  for (std::thread &T : Threads)
+    T.join();
+  // Values above the maximum are clamped.
+  EXPECT_EQ(Process::setAllocatorGlobalCacheMultiplier(100), 0u);
+  EXPECT_EQ(Process::setAllocatorGlobalCacheMultiplier(2), Default);
+  EXPECT_EQ(Process::setAllocatorGlobalCacheMultiplier(Default), 2u);
 }
 
 TEST(ProcessTest, GetRandomNumberTest) {

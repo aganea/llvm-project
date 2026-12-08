@@ -107,6 +107,19 @@ static bool coreFilesPrevented = !LLVM_ENABLE_CRASH_DUMPS;
 
 bool Process::AreCoreFilesPrevented() { return coreFilesPrevented; }
 
+#ifdef LLVM_INTEGRATED_CRT_ALLOC_RPMALLOC
+extern "C" size_t rpmalloc_set_global_cache_multiplier(size_t multiplier);
+#endif
+
+unsigned Process::setAllocatorGlobalCacheMultiplier(unsigned Multiplier) {
+#ifdef LLVM_INTEGRATED_CRT_ALLOC_RPMALLOC
+  return rpmalloc_set_global_cache_multiplier(Multiplier);
+#else
+  (void)Multiplier;
+  return 0;
+#endif
+}
+
 [[noreturn]] void Process::Exit(int RetCode, bool NoCleanup) {
   if (CrashRecoveryContext *CRC = CrashRecoveryContext::GetCurrent())
     CRC->HandleExit(RetCode);

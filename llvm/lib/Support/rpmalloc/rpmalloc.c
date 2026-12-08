@@ -803,6 +803,9 @@ static int _memory_huge_pages;
 #if ENABLE_GLOBAL_CACHE
 //! Global span cache
 static global_cache_t _memory_span_cache[LARGE_CLASS_COUNT];
+//! Current global cache size limit, as a multiple of the thread cache size (at
+//! most GLOBAL_CACHE_MULTIPLIER, which sizes the cache arrays)
+static atomic32_t _memory_global_cache_multiplier = GLOBAL_CACHE_MULTIPLIER;
 #endif
 //! Global reserved spans
 static span_t *_memory_global_reserve;
@@ -1685,13 +1688,51 @@ static void _rpmalloc_global_cache_finalize(global_cache_t *cache) {
   atomic_store32_release(&cache->lock, 0);
 }
 
+//! Number of spans the global cache for the given span count may hold
+static size_t _rpmalloc_global_cache_limit(size_t span_count) {
+  size_t multiplier = (size_t)atomic_load32(&_memory_global_cache_multiplier);
+  return (span_count == 1)
+             ? multiplier * MAX_THREAD_SPAN_CACHE
+             : multiplier * (MAX_THREAD_SPAN_LARGE_CACHE - (span_count >> 1));
+}
+
+//! Unmap the spans of a global cache above its current limit
+static void _rpmalloc_global_cache_trim(global_cache_t *cache,
+                                        size_t span_count) {
+  const size_t cache_limit = _rpmalloc_global_cache_limit(span_count);
+  span_t *unmap = 0;
+  while (!atomic_cas32_acquire(&cache->lock, 1, 0))
+    _rpmalloc_spin();
+  size_t kept = 0;
+  for (size_t ispan = 0; ispan < cache->count; ++ispan) {
+    span_t *current_span = cache->span[ispan];
+    // Like _rpmalloc_global_cache_insert_spans, keep master spans that have
+    // remaining subspans to avoid dangling them
+    if ((kept < cache_limit) ||
+        ((current_span->flags & SPAN_FLAG_MASTER) &&
+         (atomic_load32(&current_span->remaining_spans) >
+          (int32_t)current_span->span_count))) {
+      cache->span[kept++] = current_span;
+    } else {
+      current_span->next = unmap;
+      unmap = current_span;
+    }
+  }
+  cache->count = (uint32_t)kept;
+  atomic_store32_release(&cache->lock, 0);
+
+  // Unmap outside of the lock, the other threads spin on it
+  while (unmap) {
+    span_t *current_span = unmap;
+    unmap = current_span->next;
+    _rpmalloc_span_unmap(current_span);
+  }
+}
+
 static void _rpmalloc_global_cache_insert_spans(span_t **span,
                                                 size_t span_count,
                                                 size_t count) {
-  const size_t cache_limit =
-      (span_count == 1) ? GLOBAL_CACHE_MULTIPLIER * MAX_THREAD_SPAN_CACHE
-                        : GLOBAL_CACHE_MULTIPLIER *
-                              (MAX_THREAD_SPAN_LARGE_CACHE - (span_count >> 1));
+  const size_t cache_limit = _rpmalloc_global_cache_limit(span_count);
 
   global_cache_t *cache = &_memory_span_cache[span_count - 1];
 
@@ -1702,7 +1743,10 @@ static void _rpmalloc_global_cache_insert_spans(span_t **span,
 #if ENABLE_STATISTICS
   cache->insert_count += count;
 #endif
-  if ((cache->count + insert_count) > cache_limit)
+  // The limit may have been lowered below the current count
+  if (cache->count >= cache_limit)
+    insert_count = 0;
+  else if ((cache->count + insert_count) > cache_limit)
     insert_count = cache_limit - cache->count;
 
   memcpy(cache->span + cache->count, span, sizeof(span_t *) * insert_count);
@@ -3614,6 +3658,25 @@ void rpmalloc_thread_statistics(rpmalloc_thread_statistics_t *stats) {
     stats->size_use[iclass].map_calls =
         (size_t)atomic_load32(&heap->size_class_use[iclass].spans_map_calls);
   }
+#endif
+}
+
+size_t rpmalloc_set_global_cache_multiplier(size_t multiplier) {
+#if ENABLE_GLOBAL_CACHE
+  if (multiplier > GLOBAL_CACHE_MULTIPLIER)
+    multiplier = GLOBAL_CACHE_MULTIPLIER;
+  size_t previous = (size_t)atomic_load32(&_memory_global_cache_multiplier);
+  atomic_store32(&_memory_global_cache_multiplier, (int32_t)multiplier);
+  // With huge pages, spans above the limit are kept anyway (see
+  // _rpmalloc_global_cache_insert_spans)
+  if ((multiplier < previous) && (_memory_page_size <= _memory_span_size)) {
+    for (size_t iclass = 0; iclass < LARGE_CLASS_COUNT; ++iclass)
+      _rpmalloc_global_cache_trim(&_memory_span_cache[iclass], iclass + 1);
+  }
+  return previous;
+#else
+  (void)sizeof(multiplier);
+  return 0;
 #endif
 }
 

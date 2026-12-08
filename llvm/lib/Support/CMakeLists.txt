@@ -134,6 +134,8 @@ if(LLVM_INTEGRATED_CRT_ALLOC)
   if((LLVM_INTEGRATED_CRT_ALLOC MATCHES "rpmalloc$") OR LLVM_ENABLE_RPMALLOC)
     add_compile_definitions(ENABLE_OVERRIDE ENABLE_PRELOAD)
     add_compile_definitions(LLVM_INTEGRATED_CRT_ALLOC="rpmalloc")
+    # For Process::setAllocatorGlobalCacheMultiplier.
+    add_compile_definitions(LLVM_INTEGRATED_CRT_ALLOC_RPMALLOC)
     set(ALLOCATOR_FILES "${LLVM_INTEGRATED_CRT_ALLOC}/rpmalloc/rpmalloc.c")
     list(APPEND delayload_flags "${WL}-INCLUDE:malloc")
   elseif(LLVM_INTEGRATED_CRT_ALLOC MATCHES "snmalloc$")

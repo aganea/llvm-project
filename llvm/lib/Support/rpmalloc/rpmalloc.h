@@ -257,6 +257,12 @@ rpmalloc_thread_statistics(rpmalloc_thread_statistics_t *stats);
 RPMALLOC_EXPORT void
 rpmalloc_global_statistics(rpmalloc_global_statistics_t *stats);
 
+//! Set how many spans the global cache may hold, as a multiple of the thread
+//! cache size: GLOBAL_CACHE_MULTIPLIER (the default) at most, 0 to disable the
+//! global cache. Lowering it unmaps the cached spans above the new limit.
+//! Returns the previous value, or 0 without a global cache.
+RPMALLOC_EXPORT size_t rpmalloc_set_global_cache_multiplier(size_t multiplier);
+
 //! Dump all statistics in human readable format to file (should be a FILE*)
 RPMALLOC_EXPORT void rpmalloc_dump_statistics(void *file);
 

@@ -83,6 +83,17 @@ public:
   /// ProcessStatistics::PeakMemory is, or std::nullopt where unsupported.
   LLVM_ABI static std::optional<uint64_t> getCurrentMemory();
 
+  /// If LLVM was built with rpmalloc as its CRT allocator
+  /// (LLVM_ENABLE_RPMALLOC), set how much freed memory it may keep in its
+  /// global cache, which any thread can reuse: \p Multiplier times the size of
+  /// a thread's cache, 8 at most (the default), or 0 for none. Lowering it
+  /// returns the cached memory above the new limit to the system. A lower
+  /// value saves memory when threads free a lot that other threads won't reuse
+  /// soon, at the cost of more system calls. Returns the previous value, or 0
+  /// (and does nothing) without rpmalloc.
+  LLVM_ABI static unsigned
+  setAllocatorGlobalCacheMultiplier(unsigned Multiplier);
+
   /// This static function will set \p user_time to the amount of CPU time
   /// spent in user (non-kernel) mode and \p sys_time to the amount of CPU
   /// time spent in system (kernel) mode.  If the operating system does not
