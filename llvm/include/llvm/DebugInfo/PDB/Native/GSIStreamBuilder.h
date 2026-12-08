@@ -80,6 +80,12 @@ public:
   LLVM_ABI void addGlobalSymbol(const codeview::CVSymbol &Sym,
                                 BumpPtrAllocator &Alloc);
 
+  // Add a pre-serialized global symbol record that the caller knows is not a
+  // duplicate typedef or constant, without looking it up. The caller must
+  // ensure that the symbol data remains alive until the global stream is
+  // committed to disk.
+  LLVM_ABI void addUniqueGlobalSymbol(const codeview::CVSymbol &Sym);
+
 private:
   void finalizePublicBuckets();
   void finalizeGlobalBuckets(uint32_t RecordZeroOffset);
