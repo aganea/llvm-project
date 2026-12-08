@@ -15,13 +15,16 @@
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileOutputBuffer.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/TimeProfiler.h"
+#include "llvm/Support/raw_ostream.h"
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -56,6 +59,201 @@ Expected<MSFBuilder> MSFBuilder::create(BumpPtrAllocator &Allocator,
   Builder.FreeBlocks.reset(Builder.BlockMapAddr);
   Builder.IsGrowable = CanGrow;
   return Builder;
+}
+
+namespace {
+/// The file of a builder in streaming mode, mapped by commit(). Like
+/// FileOutputBuffer's on-disk buffer, but over a file that already has data.
+class StreamedFileBuffer : public FileOutputBuffer {
+public:
+  StreamedFileBuffer(StringRef Path, sys::fs::TempFile Temp,
+                     sys::fs::mapped_file_region Buf)
+      : FileOutputBuffer(Path), Buffer(std::move(Buf)), Temp(std::move(Temp)) {}
+
+  uint8_t *getBufferStart() const override { return (uint8_t *)Buffer.data(); }
+
+  uint8_t *getBufferEnd() const override {
+    return (uint8_t *)Buffer.data() + Buffer.size();
+  }
+
+  size_t getBufferSize() const override { return Buffer.size(); }
+
+  Error commit() override {
+    llvm::TimeTraceScope timeScope("Commit buffer to disk");
+    Buffer.unmap();
+    return Temp.keep(FinalPath);
+  }
+
+  ~StreamedFileBuffer() override {
+    // Close the mapping before deleting the temp file, so that the removal
+    // succeeds.
+    Buffer.unmap();
+    consumeError(Temp.discard());
+  }
+
+  void discard() override { consumeError(Temp.discard()); }
+
+private:
+  sys::fs::mapped_file_region Buffer;
+  sys::fs::TempFile Temp;
+};
+} // namespace
+
+/// The file of a builder in streaming mode, until commit() maps it.
+class MSFBuilder::StreamingFile {
+public:
+  StreamingFile(StringRef Path, sys::fs::TempFile Temp)
+      : Path(Path), Temp(std::move(Temp)),
+        OS(this->Temp.FD, /*shouldClose=*/false, /*unbuffered=*/true) {}
+
+  ~StreamingFile() {
+    if (!Taken)
+      consumeError(Temp.discard());
+  }
+
+  /// Write \p Data at \p Offset. Can be called from several threads at once.
+  Error write(uint64_t Offset, ArrayRef<uint8_t> Data) {
+    std::lock_guard<std::mutex> Lock(Mutex);
+    OS.seek(Offset);
+    OS.write(reinterpret_cast<const char *>(Data.data()), Data.size());
+    if (std::error_code EC = OS.error()) {
+      // raw_fd_ostream reports a fatal error on destruction otherwise.
+      OS.clear_error();
+      return errorCodeToError(EC);
+    }
+    return Error::success();
+  }
+
+  /// Map the whole file, of \p Size bytes, and hand it over to the buffer.
+  Expected<std::unique_ptr<FileOutputBuffer>> takeBuffer(uint64_t Size) {
+    if (auto EC = sys::fs::resize_file_before_mapping_readwrite(Temp.FD, Size))
+      return errorCodeToError(EC);
+    std::error_code EC;
+    sys::fs::mapped_file_region Map(sys::fs::convertFDToNativeFile(Temp.FD),
+                                    sys::fs::mapped_file_region::readwrite,
+                                    Size, 0, EC);
+    if (EC)
+      return errorCodeToError(EC);
+    Taken = true;
+    return std::make_unique<StreamedFileBuffer>(Path, std::move(Temp),
+                                                std::move(Map));
+  }
+
+  std::string Path;
+
+private:
+  sys::fs::TempFile Temp;
+  std::mutex Mutex;
+  raw_fd_ostream OS; // Guarded by Mutex.
+  bool Taken = false;
+};
+
+MSFBuilder::MSFBuilder(MSFBuilder &&) = default;
+MSFBuilder::~MSFBuilder() = default;
+
+Error MSFBuilder::beginStreaming(StringRef Path) {
+  assert(!Streaming && "beginStreaming() called twice");
+  // Like FileOutputBuffer, write to a temporary file that replaces the
+  // destination when committed. That cannot work for special files.
+  sys::fs::file_status Stat;
+  sys::fs::status(Path, Stat);
+  switch (Stat.type()) {
+  case sys::fs::file_type::regular_file:
+  case sys::fs::file_type::file_not_found:
+  case sys::fs::file_type::status_error:
+    break;
+  default:
+    return make_error<MSFError>(msf_error_code::not_writable,
+                                "Cannot stream to a special file");
+  }
+  Expected<sys::fs::TempFile> Temp = sys::fs::TempFile::create(
+      Path + ".tmp%%%%%%%", sys::fs::all_read | sys::fs::all_write);
+  if (!Temp)
+    return Temp.takeError();
+  Streaming = std::make_unique<StreamingFile>(Path, std::move(*Temp));
+  return Error::success();
+}
+
+Error MSFBuilder::appendToPendingStream(PendingStream &Stream,
+                                        ArrayRef<uint8_t> Data) {
+  if (Data.size() > std::numeric_limits<uint32_t>::max())
+    return make_error<MSFError>(msf_error_code::insufficient_buffer,
+                                "The stream is too large");
+  uint32_t Offset = Stream.Size;
+  if (auto EC = extendPendingStream(Stream, Data.size()))
+    return EC;
+  return writePendingStream(Stream, Offset, Data);
+}
+
+Error MSFBuilder::extendPendingStream(PendingStream &Stream, uint32_t Size) {
+  assert(Streaming && "extendPendingStream() requires beginStreaming()");
+  assert(bytesToBlocks(Stream.Size, BlockSize) == Stream.Blocks.size() &&
+         "the stream's blocks do not match its size");
+  uint64_t NewSize = uint64_t(Stream.Size) + Size;
+  if (NewSize > std::numeric_limits<uint32_t>::max())
+    return make_error<MSFError>(msf_error_code::insufficient_buffer,
+                                "The stream is too large");
+  size_t OldNum = Stream.Blocks.size();
+  uint32_t NumNew = bytesToBlocks(NewSize, BlockSize) - OldNum;
+  if (NumNew) {
+    Stream.Blocks.resize(OldNum + NumNew);
+    if (auto EC = allocateBlocks(
+            NumNew,
+            MutableArrayRef<uint32_t>(Stream.Blocks).drop_front(OldNum))) {
+      Stream.Blocks.resize(OldNum);
+      return EC;
+    }
+  }
+  Stream.Size = NewSize;
+  return Error::success();
+}
+
+Error MSFBuilder::writePendingStream(const PendingStream &Stream,
+                                     uint32_t Offset,
+                                     ArrayRef<uint8_t> Data) const {
+  assert(Streaming && "writePendingStream() requires beginStreaming()");
+  assert(uint64_t(Offset) + Data.size() <= Stream.Size &&
+         "writing past the end of the stream");
+  while (!Data.empty()) {
+    // Write as many consecutive blocks as possible at once.
+    uint32_t InBlock = Offset % BlockSize;
+    uint32_t I = Offset / BlockSize;
+    uint32_t First = Stream.Blocks[I];
+    uint64_t Len = BlockSize - InBlock;
+    for (++I; Len < Data.size() && I < Stream.Blocks.size() &&
+              Stream.Blocks[I] == Stream.Blocks[I - 1] + 1;
+         ++I)
+      Len += BlockSize;
+    Len = std::min<uint64_t>(Len, Data.size());
+    if (auto EC = Streaming->write(blockToOffset(First, BlockSize) + InBlock,
+                                   Data.take_front(Len)))
+      return EC;
+    Data = Data.drop_front(Len);
+    Offset += Len;
+  }
+  return Error::success();
+}
+
+Expected<uint32_t> MSFBuilder::addPendingStream(PendingStream &&Stream) {
+  assert(bytesToBlocks(Stream.Size, BlockSize) == Stream.Blocks.size() &&
+         "the stream's blocks do not match its size");
+  // The blocks were marked as used when they were allocated.
+  StreamData.push_back(std::make_pair(Stream.Size, std::move(Stream.Blocks)));
+  Stream = PendingStream();
+  return StreamData.size() - 1;
+}
+
+Error MSFBuilder::setPendingStream(uint32_t Idx, PendingStream &&Stream) {
+  assert(bytesToBlocks(Stream.Size, BlockSize) == Stream.Blocks.size() &&
+         "the stream's blocks do not match its size");
+  if (Idx >= StreamData.size())
+    return make_error<MSFError>(msf_error_code::no_stream);
+  if (!StreamData[Idx].second.empty())
+    return make_error<MSFError>(msf_error_code::block_in_use,
+                                "The stream already has blocks");
+  StreamData[Idx] = std::make_pair(Stream.Size, std::move(Stream.Blocks));
+  Stream = PendingStream();
+  return Error::success();
 }
 
 Error MSFBuilder::setBlockMapAddr(uint32_t Addr) {
@@ -392,7 +590,19 @@ Expected<FileBufferByteStream> MSFBuilder::commit(StringRef Path,
                                         Layout.SB->BlockSize));
   }
 
-  auto OutFileOrError = FileOutputBuffer::create(Path, FileSize);
+  auto CreateFile = [&]() -> Expected<std::unique_ptr<FileOutputBuffer>> {
+    if (!Streaming)
+      return FileOutputBuffer::create(Path, FileSize);
+    if (Path != Streaming->Path)
+      return make_error<MSFError>(msf_error_code::not_writable,
+                                  "Streaming was started for another path");
+    // The streams written so far are already in the file.
+    Expected<std::unique_ptr<FileOutputBuffer>> File =
+        Streaming->takeBuffer(FileSize);
+    Streaming.reset();
+    return File;
+  };
+  Expected<std::unique_ptr<FileOutputBuffer>> OutFileOrError = CreateFile();
   if (auto EC = OutFileOrError.takeError())
     return std::move(EC);
 

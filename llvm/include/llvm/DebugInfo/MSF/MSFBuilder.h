@@ -16,6 +16,7 @@
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/Error.h"
 #include <cstdint>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -26,7 +27,18 @@ namespace msf {
 struct MSFLayout;
 
 class MSFBuilder {
+  class StreamingFile;
+
 public:
+  /// The data of a stream that is written to the file before the layout is
+  /// final, by appendToPendingStream() or extendPendingStream() and
+  /// writePendingStream(). It has blocks but no stream index until it is given
+  /// to addPendingStream() or setPendingStream().
+  struct PendingStream {
+    uint32_t Size = 0;
+    std::vector<uint32_t> Blocks;
+  };
+
   /// Create a new `MSFBuilder`.
   ///
   /// \param BlockSize The internal block size used by the PDB file.  See
@@ -53,6 +65,45 @@ public:
                                               uint32_t BlockSize,
                                               uint32_t MinBlockCount = 0,
                                               bool CanGrow = true);
+
+  LLVM_ABI MSFBuilder(MSFBuilder &&);
+  LLVM_ABI ~MSFBuilder();
+
+  /// Create the MSF file at \p Path now, before the layout is final, so that
+  /// streams can be written to it as soon as their data is complete, with
+  /// appendToPendingStream(), instead of being kept in memory until commit().
+  /// commit() must then be given the same path; it writes the rest of the file
+  /// and replaces \p Path with it. Until then the file is a temporary one,
+  /// which is deleted if the builder is destroyed first.
+  LLVM_ABI Error beginStreaming(StringRef Path);
+
+  /// Whether beginStreaming() was called.
+  bool isStreaming() const { return Streaming != nullptr; }
+
+  /// Append \p Data to \p Stream and write it to the file, allocating blocks
+  /// as needed. Requires beginStreaming().
+  LLVM_ABI Error appendToPendingStream(PendingStream &Stream,
+                                       ArrayRef<uint8_t> Data);
+
+  /// Grow \p Stream by \p Size bytes, allocating blocks as needed, to be
+  /// written later with writePendingStream(). The order of the calls decides
+  /// which blocks the streams get. Requires beginStreaming().
+  LLVM_ABI Error extendPendingStream(PendingStream &Stream, uint32_t Size);
+
+  /// Write \p Data at \p Offset in \p Stream, which must be large enough.
+  /// Unlike the other methods, this one can be called from several threads at
+  /// once, and while another thread calls the others, as long as they do not
+  /// change \p Stream. Requires beginStreaming().
+  LLVM_ABI Error writePendingStream(const PendingStream &Stream,
+                                    uint32_t Offset,
+                                    ArrayRef<uint8_t> Data) const;
+
+  /// Add a stream that holds the data written to \p Stream.
+  LLVM_ABI Expected<uint32_t> addPendingStream(PendingStream &&Stream);
+
+  /// Make the existing stream \p Idx, which must be empty, hold the data
+  /// written to \p Stream.
+  LLVM_ABI Error setPendingStream(uint32_t Idx, PendingStream &&Stream);
 
   /// Request the block map to be at a specific block address.  This is useful
   /// when editing a MSF and you want the layout to be as stable as possible.
@@ -110,7 +161,9 @@ public:
   /// MSF layout and can be written directly to the MSF file.
   LLVM_ABI Expected<MSFLayout> generateLayout();
 
-  /// Write the MSF layout to the underlying file.
+  /// Write the MSF layout to the underlying file. The streams written before
+  /// with appendToPendingStream() are already in it; the returned buffer maps
+  /// the whole file, so the caller writes the other streams through it.
   LLVM_ABI Expected<FileBufferByteStream> commit(StringRef Path,
                                                  MSFLayout &Layout);
 
@@ -136,6 +189,7 @@ private:
   BitVector FreeBlocks;
   std::vector<uint32_t> DirectoryBlocks;
   std::vector<std::pair<uint32_t, BlockList>> StreamData;
+  std::unique_ptr<StreamingFile> Streaming;
 };
 
 } // end namespace msf
