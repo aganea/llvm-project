@@ -7,12 +7,21 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/DebugInfo/MSF/MSFBuilder.h"
+#include "llvm/Config/llvm-config.h"
 #include "llvm/DebugInfo/MSF/MSFCommon.h"
+#include "llvm/DebugInfo/MSF/MappedBlockStream.h"
+#include "llvm/Support/BinaryByteStream.h"
+#include "llvm/Support/BinaryStreamWriter.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Path.h"
 #include "llvm/Testing/Support/Error.h"
+#include "llvm/Testing/Support/SupportHelpers.h"
 
 #include "gmock/gmock-matchers.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include <thread>
 
 using namespace llvm;
 using namespace llvm::msf;
@@ -520,4 +529,282 @@ TEST_F(MSFBuilderTest, StreamDoesntUseFpmBlocksAfterGrowth) {
       EXPECT_THAT(L.DirectoryBlocks, Not(Contains(BlockSize + 2)));
     }
   }
+}
+
+// Streams written before the layout is final keep their data, land in the
+// same file as the streams written at commit, and get the stream indices they
+// are given at layout time.
+static std::vector<uint8_t> makePattern(size_t Size, uint8_t Seed) {
+  std::vector<uint8_t> V(Size);
+  for (size_t I = 0; I < Size; ++I)
+    V[I] = uint8_t(I * 7 + Seed);
+  return V;
+}
+
+// Read every stream of the MSF file at Path.
+static std::vector<std::vector<uint8_t>> readStreams(StringRef Path) {
+  std::vector<std::vector<uint8_t>> Result;
+  auto File = MemoryBuffer::getFile(Path);
+  EXPECT_TRUE(bool(File));
+  if (!File)
+    return Result;
+  const uint8_t *Base =
+      reinterpret_cast<const uint8_t *>((*File)->getBufferStart());
+  const SuperBlock *SB = reinterpret_cast<const SuperBlock *>(Base);
+  EXPECT_THAT_ERROR(validateSuperBlock(*SB), Succeeded());
+  uint32_t BlockSize = SB->BlockSize;
+  EXPECT_EQ(uint64_t(SB->NumBlocks) * BlockSize, (*File)->getBufferSize());
+  // The directory: NumStreams, the sizes, then the block lists. It fits in
+  // one block in these tests.
+  const support::ulittle32_t *DirBlocks =
+      reinterpret_cast<const support::ulittle32_t *>(
+          Base + blockToOffset(SB->BlockMapAddr, BlockSize));
+  EXPECT_LE(SB->NumDirectoryBytes, BlockSize);
+  const support::ulittle32_t *Directory =
+      reinterpret_cast<const support::ulittle32_t *>(
+          Base + blockToOffset(DirBlocks[0], BlockSize));
+  uint32_t NumStreams = Directory[0];
+  const support::ulittle32_t *Sizes = Directory + 1;
+  const support::ulittle32_t *Blocks = Sizes + NumStreams;
+  for (uint32_t S = 0; S < NumStreams; ++S) {
+    std::vector<uint8_t> Data;
+    uint32_t Size = Sizes[S];
+    for (uint32_t B = 0, E = bytesToBlocks(Size, BlockSize); B < E; ++B) {
+      const uint8_t *P = Base + blockToOffset(*Blocks++, BlockSize);
+      Data.insert(Data.end(), P,
+                  P + std::min<uint32_t>(BlockSize, Size - B * BlockSize));
+    }
+    Result.push_back(std::move(Data));
+  }
+  return Result;
+}
+
+TEST_F(MSFBuilderTest, StreamingWritesPendingStreamsEarly) {
+  unittest::TempDir Dir("msf-streaming", /*Unique=*/true);
+  SmallString<128> Path(Dir.path());
+  sys::path::append(Path, "test.msf");
+
+  auto ExpectedMsf = MSFBuilder::create(Allocator, 4096);
+  ASSERT_THAT_EXPECTED(ExpectedMsf, Succeeded());
+  auto &Msf = *ExpectedMsf;
+  ASSERT_THAT_ERROR(Msf.beginStreaming(Path), Succeeded());
+  EXPECT_TRUE(Msf.isStreaming());
+
+  // A gets 10000 bytes in three pieces and B 5000 bytes in between, so their
+  // blocks interleave and A's last block is filled across appends.
+  std::vector<uint8_t> A = makePattern(10000, 1), B = makePattern(5000, 2);
+  MSFBuilder::PendingStream PA, PB;
+  ArrayRef<uint8_t> ARef(A);
+  ASSERT_THAT_ERROR(Msf.appendToPendingStream(PA, ARef.take_front(1000)),
+                    Succeeded());
+  ASSERT_THAT_ERROR(Msf.appendToPendingStream(PB, B), Succeeded());
+  ASSERT_THAT_ERROR(
+      Msf.appendToPendingStream(PA, ARef.drop_front(1000).take_front(7000)),
+      Succeeded());
+  ASSERT_THAT_ERROR(Msf.appendToPendingStream(PA, ARef.drop_front(8000)),
+                    Succeeded());
+  EXPECT_EQ(10000u, PA.Size);
+  EXPECT_EQ(3u, PA.Blocks.size());
+  EXPECT_EQ(2u, PB.Blocks.size());
+  // B's blocks were allocated between A's first and second ones.
+  EXPECT_LT(PA.Blocks[0], PB.Blocks[0]);
+  EXPECT_LT(PB.Blocks[1], PA.Blocks[1]);
+
+  // A regular stream, an empty one that B is given to, then A.
+  std::vector<uint8_t> C = makePattern(100, 3);
+  auto SC = Msf.addStream(C.size());
+  ASSERT_THAT_EXPECTED(SC, Succeeded());
+  auto SB = Msf.addStream(0);
+  ASSERT_THAT_EXPECTED(SB, Succeeded());
+  ASSERT_THAT_ERROR(Msf.setPendingStream(*SB, std::move(PB)), Succeeded());
+  MSFBuilder::PendingStream PNonEmpty;
+  ASSERT_THAT_ERROR(Msf.appendToPendingStream(PNonEmpty, C), Succeeded());
+  EXPECT_THAT_ERROR(Msf.setPendingStream(*SC, std::move(PNonEmpty)), Failed());
+  auto SA = Msf.addPendingStream(std::move(PA));
+  ASSERT_THAT_EXPECTED(SA, Succeeded());
+  EXPECT_EQ(10000u, Msf.getStreamSize(*SA));
+  EXPECT_EQ(5000u, Msf.getStreamSize(*SB));
+
+  SmallString<128> OtherPath(Dir.path());
+  sys::path::append(OtherPath, "other.msf");
+  MSFLayout Layout;
+  EXPECT_THAT_EXPECTED(Msf.commit(OtherPath, Layout), Failed());
+}
+
+TEST_F(MSFBuilderTest, StreamingCommit) {
+  unittest::TempDir Dir("msf-streaming", /*Unique=*/true);
+  SmallString<128> Path(Dir.path());
+  sys::path::append(Path, "test.msf");
+
+  std::vector<uint8_t> A = makePattern(10000, 1), B = makePattern(5000, 2),
+                       C = makePattern(100, 3);
+  uint32_t SA, SB, SC;
+  {
+    auto ExpectedMsf = MSFBuilder::create(Allocator, 4096);
+    ASSERT_THAT_EXPECTED(ExpectedMsf, Succeeded());
+    auto &Msf = *ExpectedMsf;
+    ASSERT_THAT_ERROR(Msf.beginStreaming(Path), Succeeded());
+    MSFBuilder::PendingStream PA, PB;
+    ArrayRef<uint8_t> ARef(A);
+    ASSERT_THAT_ERROR(Msf.appendToPendingStream(PA, ARef.take_front(1000)),
+                      Succeeded());
+    ASSERT_THAT_ERROR(Msf.appendToPendingStream(PB, B), Succeeded());
+    ASSERT_THAT_ERROR(Msf.appendToPendingStream(PA, ARef.drop_front(1000)),
+                      Succeeded());
+    // Nothing replaces the destination before commit.
+    EXPECT_FALSE(sys::fs::exists(Path));
+
+    auto ExpectedSC = Msf.addStream(C.size());
+    ASSERT_THAT_EXPECTED(ExpectedSC, Succeeded());
+    SC = *ExpectedSC;
+    auto ExpectedSB = Msf.addPendingStream(std::move(PB));
+    ASSERT_THAT_EXPECTED(ExpectedSB, Succeeded());
+    SB = *ExpectedSB;
+    auto ExpectedSA = Msf.addPendingStream(std::move(PA));
+    ASSERT_THAT_EXPECTED(ExpectedSA, Succeeded());
+    SA = *ExpectedSA;
+
+    MSFLayout Layout;
+    auto ExpectedBuffer = Msf.commit(Path, Layout);
+    ASSERT_THAT_EXPECTED(ExpectedBuffer, Succeeded());
+    auto &Buffer = *ExpectedBuffer;
+    auto CS = WritableMappedBlockStream::createIndexedStream(Layout, Buffer, SC,
+                                                             Allocator);
+    BinaryStreamWriter Writer(*CS);
+    ASSERT_THAT_ERROR(Writer.writeBytes(C), Succeeded());
+    ASSERT_THAT_ERROR(Buffer.commit(), Succeeded());
+  }
+
+  std::vector<std::vector<uint8_t>> Streams = readStreams(Path);
+  ASSERT_EQ(3u, Streams.size());
+  EXPECT_EQ(A, Streams[SA]);
+  EXPECT_EQ(B, Streams[SB]);
+  EXPECT_EQ(C, Streams[SC]);
+}
+
+// An append that needs several new blocks when the free blocks are not
+// contiguous (here a hole left by a shrunk stream; in large files, the free
+// page map blocks).
+TEST_F(MSFBuilderTest, StreamingAcrossNonContiguousBlocks) {
+  unittest::TempDir Dir("msf-streaming", /*Unique=*/true);
+  SmallString<128> Path(Dir.path());
+  sys::path::append(Path, "test.msf");
+
+  constexpr uint32_t BlockSize = 4096;
+  std::vector<uint8_t> A = makePattern(3 * BlockSize + 100, 4);
+  uint32_t SA;
+  {
+    auto ExpectedMsf = MSFBuilder::create(Allocator, BlockSize);
+    ASSERT_THAT_EXPECTED(ExpectedMsf, Succeeded());
+    auto &Msf = *ExpectedMsf;
+    ASSERT_THAT_ERROR(Msf.beginStreaming(Path), Succeeded());
+    auto S1 = Msf.addStream(BlockSize);
+    auto S2 = Msf.addStream(BlockSize);
+    auto S3 = Msf.addStream(BlockSize);
+    ASSERT_THAT_EXPECTED(S1, Succeeded());
+    ASSERT_THAT_EXPECTED(S2, Succeeded());
+    ASSERT_THAT_EXPECTED(S3, Succeeded());
+    uint32_t Hole = Msf.getStreamBlocks(*S2)[0];
+    ASSERT_THAT_ERROR(Msf.setStreamSize(*S2, 0), Succeeded());
+
+    MSFBuilder::PendingStream PA;
+    ASSERT_THAT_ERROR(Msf.appendToPendingStream(PA, A), Succeeded());
+    ASSERT_EQ(4u, PA.Blocks.size());
+    EXPECT_EQ(Hole, PA.Blocks[0]);
+    EXPECT_NE(PA.Blocks[0] + 1, PA.Blocks[1]);
+    auto ExpectedSA = Msf.addPendingStream(std::move(PA));
+    ASSERT_THAT_EXPECTED(ExpectedSA, Succeeded());
+    SA = *ExpectedSA;
+
+    MSFLayout Layout;
+    auto ExpectedBuffer = Msf.commit(Path, Layout);
+    ASSERT_THAT_EXPECTED(ExpectedBuffer, Succeeded());
+    ASSERT_THAT_ERROR(ExpectedBuffer->commit(), Succeeded());
+  }
+  std::vector<std::vector<uint8_t>> Streams = readStreams(Path);
+  ASSERT_LT(SA, Streams.size());
+  EXPECT_EQ(A, Streams[SA]);
+}
+
+#if LLVM_ENABLE_THREADS
+// Streams get their blocks in the order they are extended, and can then be
+// written in any order, from several threads, while other streams are
+// extended.
+TEST_F(MSFBuilderTest, StreamingExtendThenWriteInParallel) {
+  unittest::TempDir Dir("msf-streaming", /*Unique=*/true);
+  SmallString<128> Path(Dir.path());
+  sys::path::append(Path, "test.msf");
+
+  constexpr uint32_t BlockSize = 4096;
+  constexpr unsigned NumStreams = 16;
+  std::vector<std::vector<uint8_t>> Data;
+  for (unsigned I = 0; I < NumStreams; ++I)
+    Data.push_back(makePattern(I * 1000 + 3 * BlockSize, I));
+  std::vector<uint32_t> Indices;
+  {
+    auto ExpectedMsf = MSFBuilder::create(Allocator, BlockSize);
+    ASSERT_THAT_EXPECTED(ExpectedMsf, Succeeded());
+    auto &Msf = *ExpectedMsf;
+    ASSERT_THAT_ERROR(Msf.beginStreaming(Path), Succeeded());
+
+    std::vector<MSFBuilder::PendingStream> Pending(NumStreams);
+    std::vector<std::thread> Writers;
+    std::vector<std::string> Errors(NumStreams);
+    for (unsigned I = 0; I < NumStreams; ++I) {
+      ASSERT_THAT_ERROR(Msf.extendPendingStream(Pending[I], Data[I].size()),
+                        Succeeded());
+      EXPECT_EQ(Data[I].size(), Pending[I].Size);
+      // Write the second half first, to write the stream out of order too.
+      Writers.emplace_back([&, I] {
+        ArrayRef<uint8_t> D = Data[I];
+        uint32_t Half = D.size() / 2;
+        if (Error E = joinErrors(
+                Msf.writePendingStream(Pending[I], Half, D.drop_front(Half)),
+                Msf.writePendingStream(Pending[I], 0, D.take_front(Half))))
+          Errors[I] = toString(std::move(E));
+      });
+    }
+    for (std::thread &T : Writers)
+      T.join();
+    for (const std::string &E : Errors)
+      EXPECT_EQ("", E);
+    // The blocks follow the order of the extensions.
+    for (unsigned I = 1; I < NumStreams; ++I)
+      EXPECT_LT(Pending[I - 1].Blocks.back(), Pending[I].Blocks.front());
+
+    for (unsigned I = 0; I < NumStreams; ++I) {
+      auto ExpectedIdx = Msf.addPendingStream(std::move(Pending[I]));
+      ASSERT_THAT_EXPECTED(ExpectedIdx, Succeeded());
+      Indices.push_back(*ExpectedIdx);
+    }
+    MSFLayout Layout;
+    auto ExpectedBuffer = Msf.commit(Path, Layout);
+    ASSERT_THAT_EXPECTED(ExpectedBuffer, Succeeded());
+    ASSERT_THAT_ERROR(ExpectedBuffer->commit(), Succeeded());
+  }
+  std::vector<std::vector<uint8_t>> Streams = readStreams(Path);
+  for (unsigned I = 0; I < NumStreams; ++I) {
+    ASSERT_LT(Indices[I], Streams.size());
+    EXPECT_EQ(Data[I], Streams[Indices[I]]);
+  }
+}
+#endif
+
+// A builder destroyed before commit leaves no file behind.
+TEST_F(MSFBuilderTest, StreamingWithoutCommitLeavesNoFile) {
+  unittest::TempDir Dir("msf-streaming", /*Unique=*/true);
+  SmallString<128> Path(Dir.path());
+  sys::path::append(Path, "test.msf");
+  {
+    auto ExpectedMsf = MSFBuilder::create(Allocator, 4096);
+    ASSERT_THAT_EXPECTED(ExpectedMsf, Succeeded());
+    ASSERT_THAT_ERROR(ExpectedMsf->beginStreaming(Path), Succeeded());
+    MSFBuilder::PendingStream P;
+    std::vector<uint8_t> Data(5000, 0xAB);
+    ASSERT_THAT_ERROR(ExpectedMsf->appendToPendingStream(P, Data), Succeeded());
+  }
+  std::error_code EC;
+  sys::fs::directory_iterator It(Dir.path(), EC), End;
+  ASSERT_FALSE(EC);
+  EXPECT_TRUE(It == End) << "left " << It->path();
 }
