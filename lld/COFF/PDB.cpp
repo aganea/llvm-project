@@ -51,6 +51,9 @@
 #include "llvm/Support/ScopedPrinter.h"
 #include "llvm/Support/ThreadPool.h"
 #include "llvm/Support/TimeProfiler.h"
+#include "llvm/Support/xxhash.h"
+#include <array>
+#include <atomic>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -74,10 +77,10 @@ class DebugSHandler;
 /// threads, which also free what they are built from.
 class ModuleStreamWriter {
 public:
-  /// add() writes the stream itself in single-threaded links, and unless
-  /// \p inBackground: without ghashes, merging the next objects' types changes
-  /// the ID table that serializing a stream reads.
-  ModuleStreamWriter(COFFLinkerContext &ctx, bool inBackground);
+  /// Writes the streams on \p pool, or in add() itself if it is null: without
+  /// ghashes, merging the next objects' types changes the ID table that
+  /// serializing a stream reads.
+  ModuleStreamWriter(COFFLinkerContext &ctx, ThreadPoolInterface *pool);
   /// Waits until every stream is written.
   ~ModuleStreamWriter();
 
@@ -102,7 +105,43 @@ private:
   static constexpr size_t maxReusedBuffer = 4 << 20;
 
   // Declared last, so that it is destroyed, waiting for the tasks, first.
-  std::optional<DefaultThreadPool> tasks;
+  std::optional<ThreadPoolTaskGroup> tasks;
+};
+
+/// Deduplicates the typedefs and constants of the globals stream (S_UDT and
+/// S_CONSTANT records) of objects that are prepared in parallel, as if the
+/// records were added in order: each record is kept where it first appears,
+/// in the order of the objects, then of their global records.
+class GlobalSymbolDedup {
+public:
+  struct Entry {
+    const uint8_t *data;
+    uint32_t size;
+    /// Where the record first appears: the order of the object, shifted left
+    /// by 32 bits, plus the index of the record among the object's globals.
+    std::atomic<uint64_t> firstPos;
+    Entry *next;
+
+    ArrayRef<uint8_t> record() const { return {data, size}; }
+  };
+
+  /// Look up \p record, which appears at \p pos, adding a copy of it if it is
+  /// new. Can be called from several threads at once.
+  Entry *insert(ArrayRef<uint8_t> record, uint64_t pos);
+
+  /// Free what insert() needs, keeping the copies of the records.
+  void freeIndex();
+
+private:
+  struct Shard {
+    std::mutex mu;
+    // By hash. Entries with the same hash are chained.
+    DenseMap<uint64_t, Entry *> heads;
+    BumpPtrAllocator entries;
+    BumpPtrAllocator records;
+  };
+  static constexpr unsigned shardBits = 8;
+  std::array<Shard, 1 << shardBits> shards;
 };
 
 class PDBLinker {
@@ -149,14 +188,13 @@ public:
 
   void addDebugSymbols(TpiSource *source);
 
-  // Analyze the symbol records to separate module symbols from global symbols,
-  // find string references, and calculate how large the symbol stream will be
-  // in the PDB.
-  void analyzeSymbolSubsection(SectionChunk *debugChunk,
-                               uint32_t &moduleSymOffset,
-                               uint32_t &nextRelocIndex,
-                               std::vector<StringTableFixup> &stringTableFixups,
-                               BinaryStreamRef symData);
+  /// Add the symbols of \p source, which \p dsh prepared, to the PDB.
+  void commitDebugSymbols(TpiSource *source, DebugSHandler &dsh);
+
+  /// Like calling addDebug() on each of \p sources in order, but the symbols
+  /// of several objects are prepared in parallel. Requires ghashes.
+  void addDebugInParallel(ArrayRef<TpiSource *> sources,
+                          ThreadPoolInterface &pool);
 
   // Write all module symbols from all live debug symbol subsections of the
   // given object file into the given stream writer.
@@ -208,6 +246,11 @@ private:
 
   /// Set while objects are merged into a streamed PDB file.
   std::optional<ModuleStreamWriter> moduleStreamWriter;
+
+  GlobalSymbolDedup globalSymbolDedup;
+
+  /// The order of the next object whose symbols addDebugSymbols() merges.
+  uint32_t nextSymbolsOrder = 0;
 };
 
 /// Represents an unrelocated DEBUG_S_FRAMEDATA subsection.
@@ -259,6 +302,41 @@ class DebugSHandler {
   /// handleDebugS call.
   uint32_t nextRelocIndex = 0;
 
+  /// The order of the object among those whose symbols are merged.
+  uint32_t order;
+
+  /// The records for the globals stream, one after the other, as they go in
+  /// it: relocated and remapped, and procedures already turned into
+  /// references to the module stream. commit() adds them. For each, the entry
+  /// in the table of typedefs and constants, or null for other records.
+  std::vector<uint8_t> globals;
+  std::vector<GlobalSymbolDedup::Entry *> globalEntries;
+
+  /// Holds a reference to a procedure while it is serialized.
+  BumpPtrAllocator procRefAlloc;
+
+  /// The source files of the checksums subsection, as absolute paths.
+  std::vector<std::string> checksumFiles;
+
+  /// The .debug$F sections, which commit() handles.
+  std::vector<SectionChunk *> debugFChunks;
+
+  uint32_t numGlobalSymbols = 0;
+  uint32_t numModuleSymbols = 0;
+
+  void handleDebugS(SectionChunk *debugChunk);
+
+  // Analyze the symbol records to separate module symbols from global symbols,
+  // find string references, and calculate how large the symbol stream will be
+  // in the PDB.
+  void analyzeSymbolSubsection(SectionChunk *debugChunk,
+                               BinaryStreamRef symData);
+
+  // Turn the global record at the end of `globals`, from offset `start`, into
+  // what goes in the globals stream. `symOffset` is the offset in the module
+  // stream of the record.
+  void prepareGlobalSymbol(size_t start, uint32_t symOffset);
+
   void advanceRelocIndex(SectionChunk *debugChunk, ArrayRef<uint8_t> subsec);
 
   void addUnrelocatedSubsection(SectionChunk *debugChunk,
@@ -268,12 +346,27 @@ class DebugSHandler {
                               const DebugSubsectionRecord &ss);
 
 public:
-  DebugSHandler(COFFLinkerContext &ctx, PDBLinker &linker, ObjFile &file)
-      : ctx(ctx), linker(linker), file(file) {}
+  /// The objects' \p order decides which of equal typedefs and constants the
+  /// globals stream keeps.
+  DebugSHandler(COFFLinkerContext &ctx, PDBLinker &linker, ObjFile &file,
+                uint32_t order)
+      : ctx(ctx), linker(linker), file(file), order(order) {}
 
-  void handleDebugS(SectionChunk *debugChunk);
+  /// Analyze the object's debug sections and prepare what goes into its
+  /// module stream. Only this object is changed, so that objects can be
+  /// prepared in parallel.
+  void prepare();
 
-  void finish();
+  /// Add what prepare() found to the tables shared by the objects: the
+  /// globals stream, the string table, the source files and the frame data.
+  /// The objects must be committed in order.
+  void commit();
+
+  /// Use the buffers of the global symbols of another object.
+  void takeGlobals(std::vector<uint8_t> &data,
+                   std::vector<GlobalSymbolDedup::Entry *> &entries);
+  void giveGlobals(std::vector<uint8_t> &data,
+                   std::vector<GlobalSymbolDedup::Entry *> &entries);
 };
 }
 
@@ -529,47 +622,6 @@ static bool symbolGoesInGlobalsStream(const CVSymbol &sym,
   }
 }
 
-static void addGlobalSymbol(pdb::GSIStreamBuilder &builder,
-                            BumpPtrAllocator &alloc, uint16_t modIndex,
-                            unsigned symOffset,
-                            std::vector<uint8_t> &symStorage) {
-  CVSymbol sym{ArrayRef(symStorage)};
-  switch (sym.kind()) {
-  case SymbolKind::S_CONSTANT:
-  case SymbolKind::S_UDT:
-  case SymbolKind::S_GDATA32:
-  case SymbolKind::S_GTHREAD32:
-  case SymbolKind::S_LTHREAD32:
-  case SymbolKind::S_LDATA32:
-  case SymbolKind::S_PROCREF:
-  case SymbolKind::S_LPROCREF:
-    // sym is a temporary object. The builder copies the record into alloc to
-    // stabilize it, unless it is a duplicate that it drops.
-    builder.addGlobalSymbol(sym, alloc);
-    break;
-  case SymbolKind::S_GPROC32:
-  case SymbolKind::S_LPROC32: {
-    SymbolRecordKind k = SymbolRecordKind::ProcRefSym;
-    if (sym.kind() == SymbolKind::S_LPROC32)
-      k = SymbolRecordKind::LocalProcRef;
-    ProcRefSym ps(k);
-    ps.Module = modIndex;
-    // For some reason, MSVC seems to add one to this value.
-    ++ps.Module;
-    ps.Name = getSymbolName(sym);
-    ps.SumName = 0;
-    ps.SymOffset = symOffset;
-    // Serialize the record here rather than in the builder, so that all the
-    // global symbol records are in the same allocator.
-    builder.addGlobalSymbol(
-        SymbolSerializer::writeOneSymbol(ps, alloc, CodeViewContainer::Pdb));
-    break;
-  }
-  default:
-    llvm_unreachable("Invalid symbol kind!");
-  }
-}
-
 // Check if the given symbol record was padded for alignment. If so, zero out
 // the padding bytes and update the record prefix with the new size.
 static void fixRecordAlignment(MutableArrayRef<uint8_t> recordBytes,
@@ -621,22 +673,19 @@ void PDBLinker::writeSymbolRecord(SectionChunk *debugChunk,
   translateIdSymbols(recordBytes, source);
 }
 
-void PDBLinker::analyzeSymbolSubsection(
-    SectionChunk *debugChunk, uint32_t &moduleSymOffset,
-    uint32_t &nextRelocIndex, std::vector<StringTableFixup> &stringTableFixups,
-    BinaryStreamRef symData) {
-  ObjFile *file = debugChunk->file;
+void DebugSHandler::analyzeSymbolSubsection(SectionChunk *debugChunk,
+                                            BinaryStreamRef symData) {
+  uint32_t &moduleSymOffset = moduleStreamSize;
   uint32_t moduleSymStart = moduleSymOffset;
 
   uint32_t scopeLevel = 0;
-  std::vector<uint8_t> storage;
   ArrayRef<uint8_t> sectionContents = debugChunk->getContents();
 
   ArrayRef<uint8_t> symsBuffer;
   cantFail(symData.readBytes(0, symData.getLength(), symsBuffer));
 
   if (symsBuffer.empty())
-    Warn(ctx) << "empty symbols subsection in " << file->getName();
+    Warn(ctx) << "empty symbols subsection in " << file.getName();
 
   Error ec = forEachCodeViewRecord<CVSymbol>(
       symsBuffer, [&](CVSymbol sym) -> llvm::Error {
@@ -652,15 +701,11 @@ void PDBLinker::analyzeSymbolSubsection(
         // Copy global records. Some global records (mainly procedures)
         // reference the current offset into the module stream.
         if (symbolGoesInGlobalsStream(sym, scopeLevel)) {
-          storage.clear();
-          writeSymbolRecord(debugChunk, sectionContents, sym, alignedSize,
-                            nextRelocIndex, storage);
-          addGlobalSymbol(builder.getGsiBuilder(), ctx.globalSymbolAlloc,
-                          file->moduleDBI->getModuleIndex(), moduleSymOffset,
-                          storage);
-
-          if (ctx.pdbStats.has_value())
-            ++ctx.pdbStats->globalSymbols;
+          size_t start = globals.size();
+          linker.writeSymbolRecord(debugChunk, sectionContents, sym,
+                                   alignedSize, nextRelocIndex, globals);
+          prepareGlobalSymbol(start, moduleSymOffset);
+          ++numGlobalSymbols;
         }
 
         // Update the module stream offset and record any string table index
@@ -669,9 +714,7 @@ void PDBLinker::analyzeSymbolSubsection(
         if (symbolGoesInModuleStream(sym, scopeLevel)) {
           recordStringTableReferences(sym, moduleSymOffset, stringTableFixups);
           moduleSymOffset += alignedSize;
-
-          if (ctx.pdbStats.has_value())
-            ++ctx.pdbStats->moduleSymbols;
+          ++numModuleSymbols;
         }
 
         return Error::success();
@@ -681,7 +724,7 @@ void PDBLinker::analyzeSymbolSubsection(
   // any partial records, undo that. For globals, we just keep what we have and
   // continue.
   if (ec) {
-    Warn(ctx) << "corrupt symbol records in " << file->getName();
+    Warn(ctx) << "corrupt symbol records in " << file.getName();
     moduleSymOffset = moduleSymStart;
     consumeError(std::move(ec));
   }
@@ -839,9 +882,7 @@ void DebugSHandler::handleDebugS(SectionChunk *debugChunk) {
       addFrameDataSubsection(debugChunk, ss);
       break;
     case DebugSubsectionKind::Symbols:
-      linker.analyzeSymbolSubsection(debugChunk, moduleStreamSize,
-                                     nextRelocIndex, stringTableFixups,
-                                     ss.getRecordData());
+      analyzeSymbolSubsection(debugChunk, ss.getRecordData());
       break;
 
     case DebugSubsectionKind::CrossScopeImports:
@@ -964,8 +1005,29 @@ getFileName(const DebugStringTableSubsectionRef &strings,
   return strings.getString(offset);
 }
 
-void DebugSHandler::finish() {
-  pdb::DbiStreamBuilder &dbiBuilder = linker.builder.getDbiBuilder();
+// Allocate memory for a .debug$S / .debug$F section and relocate it.
+static ArrayRef<uint8_t> relocateDebugChunk(SectionChunk &debugChunk) {
+  uint8_t *buffer =
+      debugChunk.file->symtab.ctx.pdbBuilderAlloc.Allocate<uint8_t>(
+          debugChunk.getSize());
+  assert(debugChunk.getOutputSectionIdx() == 0 &&
+         "debug sections should not be in output sections");
+  debugChunk.writeTo(buffer);
+  return ArrayRef(buffer, debugChunk.getSize());
+}
+
+void DebugSHandler::prepare() {
+  for (SectionChunk *debugChunk : file.getDebugChunks()) {
+    if (!debugChunk->live || debugChunk->getSize() == 0)
+      continue;
+    StringRef name = debugChunk->getSectionName();
+    if (name == ".debug$S")
+      handleDebugS(debugChunk);
+    else if (name == ".debug$F")
+      debugFChunks.push_back(debugChunk);
+  }
+
+  procRefAlloc.Reset();
 
   // If we found any symbol records for the module symbol stream, defer them.
   if (moduleStreamSize > kSymbolStreamMagicSize)
@@ -988,6 +1050,56 @@ void DebugSHandler::finish() {
   }
 
   ExitOnError exitOnErr;
+  for (const FileChecksumEntry &fc : checksums) {
+    SmallString<128> filename =
+        exitOnErr(cvStrTab.getString(fc.FileNameOffset));
+    linker.pdbMakeAbsolute(filename);
+    checksumFiles.push_back(std::string(filename));
+  }
+}
+
+void DebugSHandler::commit() {
+  pdb::DbiStreamBuilder &dbiBuilder = linker.builder.getDbiBuilder();
+  ExitOnError exitOnErr;
+
+  // Handle old FPO data .debug$F sections. These are relatively rare.
+  for (SectionChunk *debugChunk : debugFChunks) {
+    ArrayRef<uint8_t> relocatedDebugContents = relocateDebugChunk(*debugChunk);
+    FixedStreamArray<object::FpoData> fpoRecords;
+    BinaryStreamReader reader(relocatedDebugContents, llvm::endianness::little);
+    uint32_t count = relocatedDebugContents.size() / sizeof(object::FpoData);
+    exitOnErr(reader.readArray(fpoRecords, count));
+
+    // These are already relocated and don't refer to the string table, so we
+    // can just copy it.
+    for (const object::FpoData &fd : fpoRecords)
+      dbiBuilder.addOldFpoData(fd);
+  }
+
+  pdb::GSIStreamBuilder &gsiBuilder = linker.builder.getGsiBuilder();
+  uint64_t pos = uint64_t(order) << 32;
+  GlobalSymbolDedup::Entry *const *entry = globalEntries.data();
+  cantFail(forEachCodeViewRecord<CVSymbol>(globals, [&](CVSymbol sym) {
+    if (GlobalSymbolDedup::Entry *e = *entry++) {
+      // Of equal typedefs and constants, keep the first. The objects before
+      // this one are all prepared, so it is known.
+      if (e->firstPos.load(std::memory_order_relaxed) == pos)
+        gsiBuilder.addUniqueGlobalSymbol(CVSymbol(e->record()));
+    } else {
+      gsiBuilder.addGlobalSymbol(sym, ctx.globalSymbolAlloc);
+    }
+    ++pos;
+    return Error::success();
+  }));
+  assert(entry == globalEntries.data() + globalEntries.size());
+
+  if (ctx.pdbStats.has_value()) {
+    ctx.pdbStats->globalSymbols += numGlobalSymbols;
+    ctx.pdbStats->moduleSymbols += numModuleSymbols;
+  }
+
+  if (!cvStrTab.valid())
+    return;
 
   // Handle FPO data. Each subsection begins with a single image base
   // relocation, which is then added to the RvaStart of each frame data record
@@ -1036,18 +1148,105 @@ void DebugSHandler::finish() {
   // size as the original. Otherwise, the file references in the line and
   // inlinee line tables will be incorrect.
   auto newChecksums = std::make_unique<DebugChecksumsSubsection>(linker.pdbStrTab);
+  const std::string *filename = checksumFiles.data();
   for (const FileChecksumEntry &fc : checksums) {
-    SmallString<128> filename =
-        exitOnErr(cvStrTab.getString(fc.FileNameOffset));
-    linker.pdbMakeAbsolute(filename);
-    exitOnErr(dbiBuilder.addModuleSourceFile(*file.moduleDBI, filename));
-    newChecksums->addChecksum(filename, fc.Kind, fc.Checksum);
+    exitOnErr(dbiBuilder.addModuleSourceFile(*file.moduleDBI, *filename));
+    newChecksums->addChecksum(*filename++, fc.Kind, fc.Checksum);
   }
   assert(checksums.getArray().getUnderlyingStream().getLength() ==
              newChecksums->calculateSerializedSize() &&
          "file checksum table must have same layout");
 
   file.moduleDBI->addDebugSubsection(std::move(newChecksums));
+}
+
+void DebugSHandler::takeGlobals(
+    std::vector<uint8_t> &data,
+    std::vector<GlobalSymbolDedup::Entry *> &entries) {
+  globals = std::move(data);
+  globalEntries = std::move(entries);
+  globals.clear();
+  globalEntries.clear();
+}
+
+void DebugSHandler::giveGlobals(
+    std::vector<uint8_t> &data,
+    std::vector<GlobalSymbolDedup::Entry *> &entries) {
+  data = std::move(globals);
+  entries = std::move(globalEntries);
+}
+
+void DebugSHandler::prepareGlobalSymbol(size_t start, uint32_t symOffset) {
+  CVSymbol sym(ArrayRef(globals).drop_front(start));
+  GlobalSymbolDedup::Entry *entry = nullptr;
+  switch (sym.kind()) {
+  case SymbolKind::S_CONSTANT:
+  case SymbolKind::S_UDT:
+    // Most are duplicates.
+    entry = linker.globalSymbolDedup.insert(
+        sym.RecordData, (uint64_t(order) << 32) | globalEntries.size());
+    break;
+  case SymbolKind::S_GDATA32:
+  case SymbolKind::S_GTHREAD32:
+  case SymbolKind::S_LTHREAD32:
+  case SymbolKind::S_LDATA32:
+  case SymbolKind::S_PROCREF:
+  case SymbolKind::S_LPROCREF:
+    break;
+  case SymbolKind::S_GPROC32:
+  case SymbolKind::S_LPROC32: {
+    SymbolRecordKind k = SymbolRecordKind::ProcRefSym;
+    if (sym.kind() == SymbolKind::S_LPROC32)
+      k = SymbolRecordKind::LocalProcRef;
+    ProcRefSym ps(k);
+    ps.Module = file.moduleDBI->getModuleIndex();
+    // For some reason, MSVC seems to add one to this value.
+    ++ps.Module;
+    ps.Name = getSymbolName(sym);
+    ps.SumName = 0;
+    ps.SymOffset = symOffset;
+    // ps.Name points into the procedure's record: serialize the reference
+    // before replacing the record with it.
+    CVSymbol ref = SymbolSerializer::writeOneSymbol(ps, procRefAlloc,
+                                                    CodeViewContainer::Pdb);
+    globals.resize(start);
+    llvm::append_range(globals, ref.RecordData);
+    break;
+  }
+  default:
+    llvm_unreachable("Invalid symbol kind!");
+  }
+  globalEntries.push_back(entry);
+}
+
+GlobalSymbolDedup::Entry *GlobalSymbolDedup::insert(ArrayRef<uint8_t> record,
+                                                    uint64_t pos) {
+  uint64_t hash = xxh3_64bits(record);
+  Shard &shard = shards[hash >> (64 - shardBits)];
+  // Avoid the empty and tombstone keys of the map.
+  hash = std::min(hash, ~uint64_t(0) - 2);
+  std::lock_guard<std::mutex> lock(shard.mu);
+  Entry *&head = shard.heads[hash];
+  for (Entry *e = head; e; e = e->next) {
+    if (e->record() != record)
+      continue;
+    // Objects may be prepared out of order.
+    if (pos < e->firstPos.load(std::memory_order_relaxed))
+      e->firstPos.store(pos, std::memory_order_relaxed);
+    return e;
+  }
+  uint8_t *data = shard.records.Allocate<uint8_t>(record.size());
+  memcpy(data, record.data(), record.size());
+  head = new (shard.entries.Allocate<Entry>())
+      Entry{data, uint32_t(record.size()), {pos}, head};
+  return head;
+}
+
+void GlobalSymbolDedup::freeIndex() {
+  for (Shard &shard : shards) {
+    shard.heads = {};
+    shard.entries.Reset();
+  }
 }
 
 static void warnUnusable(InputFile *f, Error e, bool shouldWarn) {
@@ -1061,59 +1260,21 @@ static void warnUnusable(InputFile *f, Error e, bool shouldWarn) {
     diag << "\n>>> failed to load reference " << std::move(e);
 }
 
-// Allocate memory for a .debug$S / .debug$F section and relocate it.
-static ArrayRef<uint8_t> relocateDebugChunk(SectionChunk &debugChunk) {
-  uint8_t *buffer =
-      debugChunk.file->symtab.ctx.pdbBuilderAlloc.Allocate<uint8_t>(
-          debugChunk.getSize());
-  assert(debugChunk.getOutputSectionIdx() == 0 &&
-         "debug sections should not be in output sections");
-  debugChunk.writeTo(buffer);
-  return ArrayRef(buffer, debugChunk.getSize());
-}
-
 void PDBLinker::addDebugSymbols(TpiSource *source) {
   // If this TpiSource doesn't have an object file, it must be from a type
   // server PDB. Type server PDBs do not contain symbols, so stop here.
   if (!source->file)
     return;
 
-  llvm::TimeTraceScope timeScope("Merge symbols");
   ScopedTimer t(ctx.symbolMergingTimer);
-  ExitOnError exitOnErr;
-  pdb::DbiStreamBuilder &dbiBuilder = builder.getDbiBuilder();
-  DebugSHandler dsh(ctx, *this, *source->file);
-  // Now do all live .debug$S and .debug$F sections.
-  for (SectionChunk *debugChunk : source->file->getDebugChunks()) {
-    if (!debugChunk->live || debugChunk->getSize() == 0)
-      continue;
+  DebugSHandler dsh(ctx, *this, *source->file, nextSymbolsOrder++);
+  dsh.prepare();
+  commitDebugSymbols(source, dsh);
+}
 
-    bool isDebugS = debugChunk->getSectionName() == ".debug$S";
-    bool isDebugF = debugChunk->getSectionName() == ".debug$F";
-    if (!isDebugS && !isDebugF)
-      continue;
-
-    if (isDebugS) {
-      dsh.handleDebugS(debugChunk);
-    } else if (isDebugF) {
-      // Handle old FPO data .debug$F sections. These are relatively rare.
-      ArrayRef<uint8_t> relocatedDebugContents =
-          relocateDebugChunk(*debugChunk);
-      FixedStreamArray<object::FpoData> fpoRecords;
-      BinaryStreamReader reader(relocatedDebugContents,
-                                llvm::endianness::little);
-      uint32_t count = relocatedDebugContents.size() / sizeof(object::FpoData);
-      exitOnErr(reader.readArray(fpoRecords, count));
-
-      // These are already relocated and don't refer to the string table, so we
-      // can just copy it.
-      for (const object::FpoData &fd : fpoRecords)
-        dbiBuilder.addOldFpoData(fd);
-    }
-  }
-
-  // Do any post-processing now that all .debug$S sections have been processed.
-  dsh.finish();
+void PDBLinker::commitDebugSymbols(TpiSource *source, DebugSHandler &dsh) {
+  llvm::TimeTraceScope timeScope("Merge symbols");
+  dsh.commit();
 
   // The module stream is complete: write it now, while the .debug$S pages are
   // still resident, rather than keeping what it is made of until commit.
@@ -1121,22 +1282,99 @@ void PDBLinker::addDebugSymbols(TpiSource *source) {
     moduleStreamWriter->add(source);
 }
 
+void PDBLinker::addDebugInParallel(ArrayRef<TpiSource *> sources,
+                                   ThreadPoolInterface &pool) {
+  assert(ctx.config.debugGHashes && "the ID table is not complete");
+  ScopedTimer t(ctx.symbolMergingTimer);
+
+  // Prepare each object's symbols on `pool`, and commit them on this thread,
+  // in order. At most `window` objects are prepared ahead.
+  size_t n = sources.size();
+  size_t window = 2 * pool.getMaxConcurrency();
+  std::vector<std::unique_ptr<DebugSHandler>> handlers(n);
+  std::vector<uint8_t> prepared(n); // Guarded by mu.
+  std::mutex mu;
+  std::condition_variable preparedCV;
+  // Buffers for the global symbols. The allocator would keep the memory of
+  // buffers freed by another thread than the one that allocated them.
+  std::vector<std::pair<std::vector<uint8_t>,
+                        std::vector<GlobalSymbolDedup::Entry *>>>
+      freeBuffers; // Guarded by mu.
+  constexpr size_t maxReusedBuffer = 4 << 20;
+
+  // Only sources whose types were merged have symbols to merge. Type servers
+  // have no symbols.
+  std::vector<uint8_t> hasSymbols(n);
+  for (size_t i = 0; i < n; ++i)
+    hasSymbols[i] = sources[i]->file && !sources[i]->typeMergingError;
+
+  auto prepare = [&](size_t i) {
+    if (hasSymbols[i]) {
+      auto dsh =
+          std::make_unique<DebugSHandler>(ctx, *this, *sources[i]->file, i);
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        if (!freeBuffers.empty()) {
+          dsh->takeGlobals(freeBuffers.back().first, freeBuffers.back().second);
+          freeBuffers.pop_back();
+        }
+      }
+      dsh->prepare();
+      handlers[i] = std::move(dsh);
+    }
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      prepared[i] = 1;
+    }
+    preparedCV.notify_one();
+  };
+  // Declared last, so that it is destroyed, waiting for the tasks, first.
+  ThreadPoolTaskGroup tasks(pool);
+  for (size_t i = 0; i < std::min(n, window); ++i)
+    tasks.async([&prepare, i] { prepare(i); });
+
+  for (size_t i = 0; i < n; ++i) {
+    {
+      std::unique_lock<std::mutex> lock(mu);
+      preparedCV.wait(lock, [&] { return prepared[i]; });
+    }
+    if (i + window < n)
+      tasks.async([&prepare, i = i + window] { prepare(i); });
+
+    TpiSource *source = sources[i];
+    Error typeError = std::move(source->typeMergingError);
+    if (typeError) {
+      // If type merging failed, ignore the symbols.
+      warnUnusable(source->file, std::move(typeError),
+                   ctx.config.warnDebugInfoUnusable);
+      continue;
+    }
+    std::unique_ptr<DebugSHandler> dsh = std::move(handlers[i]);
+    if (!dsh)
+      continue;
+    commitDebugSymbols(source, *dsh);
+
+    std::vector<uint8_t> data;
+    std::vector<GlobalSymbolDedup::Entry *> entries;
+    dsh->giveGlobals(data, entries);
+    dsh.reset();
+    if (data.capacity() <= maxReusedBuffer) {
+      std::lock_guard<std::mutex> lock(mu);
+      freeBuffers.emplace_back(std::move(data), std::move(entries));
+    }
+  }
+}
+
 ModuleStreamWriter::ModuleStreamWriter(COFFLinkerContext &ctx,
-                                       bool inBackground)
+                                       ThreadPoolInterface *pool)
     : ctx(ctx) {
-  // Writing the streams takes less time than merging the objects, so a couple
-  // of threads keep up. More would only hold more memory: each thread's
-  // allocator caches what the thread frees.
-  unsigned threads =
-      std::min(2u, parallel::strategy.compute_thread_count() - 1);
-  maxPending = 4 * threads;
-  if (inBackground && threads)
-    tasks.emplace(hardware_concurrency(threads));
+  if (pool) {
+    maxPending = 2 * pool->getMaxConcurrency();
+    tasks.emplace(*pool);
+  }
 }
 
 ModuleStreamWriter::~ModuleStreamWriter() {
-  if (tasks)
-    tasks->wait();
   tasks.reset();
   assert(written == added && "module streams left unwritten");
 }
@@ -1306,23 +1544,40 @@ void PDBLinker::addObjectsToPDB() {
       checkpointMemory(ctx, "Type hashes freed");
     }
 
+    // With ghashes, the types are all merged: the symbols of the objects can
+    // be prepared, and their module streams written, in parallel. A few
+    // threads keep up with committing the objects in order. More would hold
+    // more memory, which the allocator caches per thread.
+    unsigned threads = parallel::strategy.compute_thread_count();
+    std::optional<DefaultThreadPool> pool;
+    if (ctx.config.debugGHashes && threads > 1)
+      pool.emplace(hardware_concurrency(std::min(16u, threads)));
+
     // Merge dependencies and then regular objects.
     if (builder.getMsfBuilder().isStreaming())
-      moduleStreamWriter.emplace(ctx, /*inBackground=*/ctx.config.debugGHashes);
-    {
-      llvm::TimeTraceScope timeScope("Merge debug info (dependencies)");
-      for (TpiSource *source : tMerger.dependencySources)
-        addDebug(source);
-    }
-    {
-      llvm::TimeTraceScope timeScope("Merge debug info (objects)");
-      for (TpiSource *source : tMerger.objectSources)
-        addDebug(source);
+      moduleStreamWriter.emplace(ctx, pool ? &*pool : nullptr);
+    if (pool) {
+      llvm::TimeTraceScope timeScope("Merge debug info");
+      std::vector<TpiSource *> sources(tMerger.dependencySources);
+      llvm::append_range(sources, tMerger.objectSources);
+      addDebugInParallel(sources, *pool);
+    } else {
+      {
+        llvm::TimeTraceScope timeScope("Merge debug info (dependencies)");
+        for (TpiSource *source : tMerger.dependencySources)
+          addDebug(source);
+      }
+      {
+        llvm::TimeTraceScope timeScope("Merge debug info (objects)");
+        for (TpiSource *source : tMerger.objectSources)
+          addDebug(source);
+      }
     }
     {
       llvm::TimeTraceScope timeScope("Wait for module streams");
       moduleStreamWriter.reset();
     }
+    globalSymbolDedup.freeIndex();
     checkpointMemory(ctx, "Symbols merged");
 
     builder.getStringTableBuilder().setStrings(pdbStrTab);
