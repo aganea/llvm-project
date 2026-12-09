@@ -68,11 +68,29 @@ void lld::unlinkAsync(StringRef path) {
   // we are using here. If this code stops working this is worth
   // bearing in mind.
   SmallString<128> tmpName;
+  bool renamed = false;
   if (!sys::fs::createUniqueFile(path + "%%%%%%%%.tmp", tmpName)) {
-    if (!sys::fs::rename(path, tmpName))
+    if (!sys::fs::rename(path, tmpName)) {
       path = tmpName;
-    else
+      renamed = true;
+    } else {
       sys::fs::remove(tmpName);
+    }
+  }
+
+  // Deleting a file frees its pages in the file cache, which takes about
+  // 0.15 s per GB. That is done when its last handle is closed, so open it,
+  // remove it, and close it in the background. If the process exits first,
+  // the file is still deleted when the handle is closed at exit. Nothing else
+  // uses the unique name.
+  if (renamed && parallel::strategy.ThreadsRequested != 1) {
+    Expected<sys::fs::file_t> f = sys::fs::openNativeFileForRead(path);
+    if (f) {
+      sys::fs::remove(path);
+      std::thread([f = *f]() mutable { sys::fs::closeFile(f); }).detach();
+      return;
+    }
+    consumeError(f.takeError());
   }
   sys::fs::remove(path);
 #else

@@ -16,6 +16,7 @@
 #include "Symbols.h"
 #include "TypeMerger.h"
 #include "Writer.h"
+#include "lld/Common/Filesystem.h"
 #include "lld/Common/Timer.h"
 #include "llvm/DebugInfo/CodeView/DebugFrameDataSubsection.h"
 #include "llvm/DebugInfo/CodeView/DebugInlineeLinesSubsection.h"
@@ -2288,6 +2289,11 @@ void PDBLinker::commit(codeview::GUID *guid) {
   // Print an error and continue if PDB writing fails. This is done mainly so
   // the user can see the output of /time and /summary, which is very helpful
   // when trying to figure out why a PDB file is too large.
+  //
+  // The PDB is written even if the link failed, and replaces the old one,
+  // which deletes it. That takes long for a large PDB, so remove the old one
+  // now, in the background, while the last streams are written.
+  unlinkAsync(ctx.config.pdbPath);
   if (Error e = builder.commit(ctx.config.pdbPath, guid)) {
     e = handleErrors(std::move(e), [&](const llvm::msf::MSFError &me) {
       Err(ctx) << me.message();

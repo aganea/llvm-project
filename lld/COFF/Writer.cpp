@@ -19,6 +19,7 @@
 #include "SymbolTable.h"
 #include "Symbols.h"
 #include "lld/Common/ErrorHandler.h"
+#include "lld/Common/Filesystem.h"
 #include "lld/Common/Memory.h"
 #include "lld/Common/Timer.h"
 #include "llvm/ADT/DenseMap.h"
@@ -868,6 +869,9 @@ void Writer::run() {
 
   llvm::TimeTraceScope timeScope("Commit PE to disk");
   ScopedTimer t2(ctx.outputCommitTimer);
+  // The output replaces the old one, which deletes it. That takes long for a
+  // large file, so remove the old one first, in the background.
+  unlinkAsync(buffer->getPath());
   if (auto e = buffer->commit())
     Fatal(ctx) << "failed to write output '" << buffer->getPath()
                << "': " << toString(std::move(e));
