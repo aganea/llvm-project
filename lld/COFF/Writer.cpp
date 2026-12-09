@@ -2908,9 +2908,19 @@ void Writer::addBaserels() {
     if (sec->header.Characteristics & IMAGE_SCN_MEM_DISCARDABLE)
       continue;
     llvm::TimeTraceScope timeScope("Base relocations: ", sec->name);
-    // Collect all locations for base relocations.
-    for (Chunk *c : sec->chunks)
-      c->getBaserels(&v);
+    // Collect all locations for base relocations. This reads the relocations
+    // of every chunk, so do it in parallel.
+    const size_t chunkSize = 1024;
+    std::vector<std::vector<Baserel>> parts(
+        divideCeil(sec->chunks.size(), chunkSize));
+    parallelFor(0, parts.size(), [&](size_t i) {
+      for (Chunk *c : ArrayRef(sec->chunks)
+                          .drop_front(i * chunkSize)
+                          .take_front(chunkSize))
+        c->getBaserels(&parts[i]);
+    });
+    for (const std::vector<Baserel> &part : parts)
+      llvm::append_range(v, part);
     // Add the addresses to .reloc section.
     if (!v.empty())
       addBaserelBlocks(v);
