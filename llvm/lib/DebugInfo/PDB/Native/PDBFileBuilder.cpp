@@ -25,7 +25,6 @@
 #include "llvm/Support/CRC.h"
 #include "llvm/Support/Parallel.h"
 #include "llvm/Support/Path.h"
-#include "llvm/Support/Process.h"
 #include "llvm/Support/TimeProfiler.h"
 
 #include <ctime>
@@ -286,16 +285,21 @@ void PDBFileBuilder::commitInjectedSources(WritableBinaryStream &MsfBuffer,
   }
 }
 
-// Read a byte of every page of \p Data, in parallel.
-static void faultIn(ArrayRef<uint8_t> Data) {
-  const size_t PageSize = sys::Process::getPageSizeEstimate();
-  const size_t ChunkSize = 1 << 20;
-  parallelFor(0, divideCeil(Data.size(), ChunkSize), [&](size_t I) {
-    const volatile uint8_t *P = Data.data();
-    size_t End = std::min(Data.size(), (I + 1) * ChunkSize);
-    for (size_t J = I * ChunkSize; J < End; J += PageSize)
-      (void)P[J];
+// Hash \p Data in parallel: hash chunks of it, then hash the chunk hashes. Data
+// that fits in one chunk is hashed directly. The parallel reads also map in
+// faster what was streamed to the file before commit.
+static uint64_t hashContents(ArrayRef<uint8_t> Data) {
+  const size_t ChunkSize = 4 << 20;
+  size_t NumChunks = divideCeil(Data.size(), ChunkSize);
+  if (NumChunks <= 1)
+    return xxh3_64bits(Data);
+  std::vector<support::ulittle64_t> Hashes(NumChunks);
+  parallelFor(0, NumChunks, [&](size_t I) {
+    Hashes[I] =
+        xxh3_64bits(Data.drop_front(I * ChunkSize).take_front(ChunkSize));
   });
+  return xxh3_64bits(ArrayRef(reinterpret_cast<const uint8_t *>(Hashes.data()),
+                              Hashes.size() * sizeof(Hashes[0])));
 }
 
 Error PDBFileBuilder::commit(StringRef Filename, codeview::GUID *Guid) {
@@ -303,7 +307,6 @@ Error PDBFileBuilder::commit(StringRef Filename, codeview::GUID *Guid) {
   if (auto EC = finalizeMsfLayout())
     return EC;
 
-  bool Streamed = Msf->isStreaming();
   MSFLayout Layout;
   Expected<FileBufferByteStream> ExpectedMsfBuffer =
       Msf->commit(Filename, Layout);
@@ -386,13 +389,9 @@ Error PDBFileBuilder::commit(StringRef Filename, codeview::GUID *Guid) {
   if (Info->hashPDBContentsToGUID()) {
     llvm::TimeTraceScope timeScope("Compute build ID");
 
-    // Compute a hash of all sections of the output file. What was streamed to
-    // the file before commit is not mapped in yet, and faulting it in one
-    // page at a time, as the hash reads it, takes longer than the hash.
+    // Compute a hash of all sections of the output file.
     ArrayRef<uint8_t> Contents(Buffer.getBufferStart(), Buffer.getBufferEnd());
-    if (Streamed)
-      faultIn(Contents);
-    uint64_t Digest = xxh3_64bits(Contents);
+    uint64_t Digest = hashContents(Contents);
 
     H->Age = 1;
 
