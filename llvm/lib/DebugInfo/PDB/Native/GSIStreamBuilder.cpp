@@ -23,12 +23,12 @@
 #include "llvm/DebugInfo/PDB/Native/GlobalsStream.h"
 #include "llvm/DebugInfo/PDB/Native/Hash.h"
 #include "llvm/DebugInfo/PDB/Native/RawTypes.h"
-#include "llvm/Support/BinaryItemStream.h"
 #include "llvm/Support/BinaryStreamWriter.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/Parallel.h"
 #include "llvm/Support/TimeProfiler.h"
 #include <algorithm>
+#include <mutex>
 #include <vector>
 
 using namespace llvm;
@@ -392,40 +392,60 @@ void GSIStreamBuilder::addUniqueGlobalSymbol(const codeview::CVSymbol &Symbol) {
   Globals.push_back(Symbol);
 }
 
-// Serialize each public and write it.
-static Error writePublics(BinaryStreamWriter &Writer,
-                          ArrayRef<BulkPublic> Publics) {
-  std::vector<uint8_t> Storage;
-  for (const BulkPublic &Pub : Publics) {
-    Storage.resize(sizeOfPublic(Pub));
-    serializePublic(Storage.data(), Pub);
-    if (Error E = Writer.writeBytes(Storage))
-      return E;
-  }
-  return Error::success();
-}
-
-static Error writeRecords(BinaryStreamWriter &Writer,
-                          ArrayRef<CVSymbol> Records) {
-  BinaryItemStream<CVSymbol> ItemStream(llvm::endianness::little);
-  ItemStream.setItems(Records);
-  BinaryStreamRef RecordsRef(ItemStream);
-  return Writer.writeStreamRef(RecordsRef);
+template <typename T>
+static ArrayRef<T> getChunk(ArrayRef<T> Items, size_t I, size_t ChunkSize) {
+  return Items.drop_front(I * ChunkSize).take_front(ChunkSize);
 }
 
 Error GSIStreamBuilder::commitSymbolRecordStream(
     WritableBinaryStreamRef Stream) {
-  BinaryStreamWriter Writer(Stream);
-
   // Write public symbol records first, followed by global symbol records.  This
   // must match the order that we assume in finalizeMsfLayout when computing
   // PSHZero and GSHZero.
-  if (auto EC = writePublics(Writer, Publics))
-    return EC;
-  if (auto EC = writeRecords(Writer, Globals))
-    return EC;
+  //
+  // There can be millions of records, so serialize them in parallel, in chunks.
+  // Each chunk is written to its offset in the stream with one call.
+  const size_t ChunkSize = 4096;
+  size_t NumPublicChunks = divideCeil(Publics.size(), ChunkSize);
+  size_t NumGlobalChunks = divideCeil(Globals.size(), ChunkSize);
 
-  return Error::success();
+  // The publics know their offsets. Compute the offsets of the global chunks.
+  std::vector<uint64_t> GlobalChunkOffsets(NumGlobalChunks + 1);
+  parallelFor(0, NumGlobalChunks, [&](size_t I) {
+    uint64_t Size = 0;
+    for (const CVSymbol &Sym : getChunk(ArrayRef(Globals), I, ChunkSize))
+      Size += Sym.length();
+    GlobalChunkOffsets[I + 1] = Size;
+  });
+  GlobalChunkOffsets[0] = PSH->RecordByteSize;
+  for (size_t I = 0; I < NumGlobalChunks; ++I)
+    GlobalChunkOffsets[I + 1] += GlobalChunkOffsets[I];
+
+  std::mutex ErrMutex;
+  Error Err = Error::success();
+  parallelFor(0, NumPublicChunks + NumGlobalChunks, [&](size_t I) {
+    std::vector<uint8_t> Storage;
+    uint64_t Offset;
+    if (I < NumPublicChunks) {
+      ArrayRef<BulkPublic> Pubs = getChunk(ArrayRef(Publics), I, ChunkSize);
+      Offset = Pubs.front().SymOffset;
+      Storage.resize(Pubs.back().SymOffset + sizeOfPublic(Pubs.back()) -
+                     Offset);
+      for (const BulkPublic &Pub : Pubs)
+        serializePublic(Storage.data() + (Pub.SymOffset - Offset), Pub);
+    } else {
+      I -= NumPublicChunks;
+      Offset = GlobalChunkOffsets[I];
+      Storage.reserve(GlobalChunkOffsets[I + 1] - Offset);
+      for (const CVSymbol &Sym : getChunk(ArrayRef(Globals), I, ChunkSize))
+        llvm::append_range(Storage, Sym.data());
+    }
+    if (Error E = Stream.writeBytes(Offset, Storage)) {
+      std::lock_guard<std::mutex> Lock(ErrMutex);
+      Err = joinErrors(std::move(Err), std::move(E));
+    }
+  });
+  return Err;
 }
 
 static std::vector<support::ulittle32_t>
