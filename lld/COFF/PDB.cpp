@@ -2093,14 +2093,18 @@ void PDBLinker::addSections(ArrayRef<uint8_t> sectionTable) {
   linkerModule.setPdbFilePathNI(pdbFilePathNI);
   addCommonLinkerModuleSymbols(nativePath, linkerModule);
 
-  // Add section contributions. They must be ordered by ascending RVA.
+  // Add section contributions. They must be ordered by ascending RVA. Each
+  // one has a CRC of the chunk's contents, so create them in parallel.
+  std::vector<pdb::SectionContrib> contribs;
   for (OutputSection *os : ctx.outputSections) {
     addLinkerModuleSectionSymbol(linkerModule, *os, ctx.config.mingw);
-    for (Chunk *c : os->chunks) {
-      pdb::SectionContrib sc =
-          createSectionContrib(ctx, c, linkerModule.getModuleIndex());
+    contribs.resize(os->chunks.size());
+    parallelFor(0, os->chunks.size(), [&](size_t i) {
+      contribs[i] = createSectionContrib(ctx, os->chunks[i],
+                                         linkerModule.getModuleIndex());
+    });
+    for (const pdb::SectionContrib &sc : contribs)
       builder.getDbiBuilder().addSectionContrib(sc);
-    }
   }
 
   // The * Linker * first section contrib is only used along with /INCREMENTAL,
