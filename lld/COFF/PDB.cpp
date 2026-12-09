@@ -1611,8 +1611,7 @@ void PDBLinker::addPublicsToPDB() {
   ScopedTimer t3(ctx.publicsLayoutTimer);
   // Compute the public symbols.
   auto &gsiBuilder = builder.getGsiBuilder();
-  std::vector<pdb::BulkPublic> publics;
-  ctx.symtab.forEachSymbol([&publics, this](Symbol *s) {
+  auto addPublic = [this](Symbol *s, std::vector<pdb::BulkPublic> &publics) {
     // Only emit external, defined, live symbols that have a chunk. Static,
     // non-external symbols do not appear in the symbol table.
     auto *def = dyn_cast<Defined>(s);
@@ -1635,7 +1634,26 @@ void PDBLinker::addPublicsToPDB() {
       }
       publics.push_back(createPublic(ctx, def));
     }
+  };
+  // Reading the symbols and their chunks misses the cache, and there can be
+  // millions of them, so do it in parallel.
+  std::vector<Symbol *> syms;
+  ctx.symtab.forEachSymbol([&](Symbol *s) { syms.push_back(s); });
+  const size_t chunkSize = 1 << 14;
+  std::vector<std::vector<pdb::BulkPublic>> chunks(
+      divideCeil(syms.size(), chunkSize));
+  parallelFor(0, chunks.size(), [&](size_t i) {
+    for (Symbol *s :
+         ArrayRef(syms).drop_front(i * chunkSize).take_front(chunkSize))
+      addPublic(s, chunks[i]);
   });
+  size_t numPublics = 0;
+  for (const std::vector<pdb::BulkPublic> &chunk : chunks)
+    numPublics += chunk.size();
+  std::vector<pdb::BulkPublic> publics;
+  publics.reserve(numPublics);
+  for (const std::vector<pdb::BulkPublic> &chunk : chunks)
+    llvm::append_range(publics, chunk);
 
   if (ctx.pdbStats.has_value())
     ctx.pdbStats->publicSymbols = publics.size();
