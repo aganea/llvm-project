@@ -1317,12 +1317,27 @@ void TypeMerger::mergeTypesWithGHash(
   // - item records
   //   - source 0, type 1...
   //   - source 1, type 0...
-  std::vector<GHashCell> entries;
-  entries.reserve(ghashState.table.numFilled);
-  for (const GHashCell &cell : ArrayRef(ghashState.table.table, tableSize)) {
-    if (!cell.isEmpty())
-      entries.push_back(cell);
-  }
+  // The table is large: count the cells of each chunk of it, then copy them,
+  // in parallel.
+  constexpr size_t chunkSize = 1 << 16;
+  size_t numChunks = divideCeil(tableSize, chunkSize);
+  std::vector<size_t> chunkStart(numChunks + 1);
+  auto chunk = [&](size_t c) {
+    return ArrayRef(ghashState.table.table, tableSize)
+        .slice(c * chunkSize)
+        .take_front(chunkSize);
+  };
+  parallelFor(0, numChunks, [&](size_t c) {
+    chunkStart[c + 1] = llvm::count_if(
+        chunk(c), [](const GHashCell &cell) { return !cell.isEmpty(); });
+  });
+  for (size_t c = 0; c < numChunks; ++c)
+    chunkStart[c + 1] += chunkStart[c];
+  std::vector<GHashCell> entries(chunkStart[numChunks]);
+  parallelFor(0, numChunks, [&](size_t c) {
+    llvm::copy_if(chunk(c), entries.begin() + chunkStart[c],
+                  [](const GHashCell &cell) { return !cell.isEmpty(); });
+  });
   parallelSort(entries, std::less<GHashCell>());
   ctx.ghashTableBytes += entries.capacity() * sizeof(GHashCell);
   Log(ctx) << formatv(
@@ -1343,21 +1358,32 @@ void TypeMerger::mergeTypesWithGHash(
   // Make a list of the "unique" type records to merge for each tpi source. Type
   // merging will skip indices not on this list. Store the destination PDB type
   // index for these unique types in the tpiMap for each source. The entries for
-  // non-unique types will be filled in prior to type merging.
-  for (uint32_t i = 0, e = entries.size(); i < e; ++i) {
-    auto &cell = entries[i];
-    uint32_t tpiSrcIdx = cell.getTpiSrcIdx();
+  // non-unique types will be filled in prior to type merging. The entries of a
+  // source are a range of the types and a range of the items, so the sources
+  // can be done in parallel.
+  parallelFor(0, ctx.tpiSourceList.size(), [&](size_t tpiSrcIdx) {
     TpiSource *source = ctx.tpiSourceList[tpiSrcIdx];
-    source->uniqueTypes.push_back(cell.getGHashIdx());
+    auto add = [&](bool isItem) {
+      auto begin = std::lower_bound(entries.begin(), entries.end(),
+                                    GHashCell(isItem, tpiSrcIdx, 0));
+      auto end = std::lower_bound(begin, entries.end(),
+                                  GHashCell(isItem, tpiSrcIdx + 1, 0));
+      for (auto it = begin; it != end; ++it) {
+        source->uniqueTypes.push_back(it->getGHashIdx());
 
-    // Update the ghash table to store the destination PDB type index in the
-    // table.
-    uint32_t pdbTypeIndex = i < numTypes ? i : i - numTypes;
-    uint32_t ghashCellIndex =
-        source->indexMapStorage[cell.getGHashIdx()].toArrayIndex();
-    ghashState.table.table[ghashCellIndex] =
-        GHashCell(cell.isItem(), cell.getTpiSrcIdx(), pdbTypeIndex);
-  }
+        // Update the ghash table to store the destination PDB type index in
+        // the table.
+        uint32_t i = it - entries.begin();
+        uint32_t pdbTypeIndex = isItem ? i - numTypes : i;
+        uint32_t ghashCellIndex =
+            source->indexMapStorage[it->getGHashIdx()].toArrayIndex();
+        ghashState.table.table[ghashCellIndex] =
+            GHashCell(isItem, tpiSrcIdx, pdbTypeIndex);
+      }
+    };
+    add(/*isItem=*/false);
+    add(/*isItem=*/true);
+  });
 
   // In parallel, remap all types.
   for (TpiSource *source : dependencySources)
