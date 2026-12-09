@@ -40,6 +40,7 @@
 #include "llvm/DebugInfo/CodeView/Line.h"
 #include "llvm/DebugInfo/CodeView/SymbolRecord.h"
 #include "llvm/DebugInfo/CodeView/TypeRecord.h"
+#include "llvm/DebugInfo/CodeView/TypeRecordHelpers.h"
 #include "llvm/DebugInfo/CodeView/TypeTableCollection.h"
 #include "llvm/DebugInfo/CodeView/TypeVisitorCallbackPipeline.h"
 #include "llvm/IR/Constants.h"
@@ -808,15 +809,15 @@ void CodeViewDebug::emitTypeGlobalHashes() {
   if (TypeTable.empty())
     return;
 
-  // Start the .debug$H section with the version and hash algorithm, currently
-  // hardcoded to version 0, SHA1.
+  // Start the .debug$H section with the version and hash algorithm. Version 1
+  // adds the item bits after the hashes.
   OS.switchSection(Asm->getObjFileLowering().getCOFFGlobalTypeHashesSection());
 
   OS.emitValueToAlignment(Align(4));
   OS.AddComment("Magic");
   OS.emitInt32(COFF::DEBUG_HASHES_SECTION_MAGIC);
   OS.AddComment("Section Version");
-  OS.emitInt16(0);
+  OS.emitInt16(1);
   OS.AddComment("Hash Algorithm");
   OS.emitInt16(uint16_t(GlobalTypeHashAlg::BLAKE3));
 
@@ -836,6 +837,19 @@ void CodeViewDebug::emitTypeGlobalHashes() {
                 GHR.Hash.size());
     OS.emitBinaryData(S);
   }
+
+  // Then a bit per record, set if it is an ID record, which goes to the IPI
+  // stream of the PDB. With it, the linker doesn't have to read .debug$T to
+  // know where each record goes before merging.
+  ArrayRef<ArrayRef<uint8_t>> Records = TypeTable.records();
+  std::string ItemBits(divideCeil(Records.size(), 8), '\0');
+  for (size_t I = 0, E = Records.size(); I != E; ++I) {
+    auto *Prefix = reinterpret_cast<const RecordPrefix *>(Records[I].data());
+    if (isIdRecord(TypeLeafKind(uint16_t(Prefix->RecordKind))))
+      ItemBits[I / 8] |= 1 << (I % 8);
+  }
+  OS.AddComment("Item bits");
+  OS.emitBinaryData(ItemBits);
 }
 
 void CodeViewDebug::emitObjName() {

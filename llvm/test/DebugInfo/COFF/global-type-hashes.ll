@@ -305,7 +305,7 @@ attributes #3 = { mustprogress noinline nounwind optnone "frame-pointer"="none" 
 ; YAML:     Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_DISCARDABLE, IMAGE_SCN_MEM_READ ]
 ; YAML:     Alignment:       4
 ; YAML:     GlobalHashes:
-; YAML:       Version:         0
+; YAML:       Version:         1
 ; YAML:       HashAlgorithm:   2
 ; YAML:       HashValues:
 ; YAML:         - 0FDF2CE06172DBE8
@@ -329,14 +329,18 @@ attributes #3 = { mustprogress noinline nounwind optnone "frame-pointer"="none" 
 ; YAML:         - 5349856AF14E2246
 ; YAML:         - 55A48E0466FDCDA6
 ; YAML:         - EE6329A02D9F4959
+; YAML:       ItemBits:        08701F
 
 ; ASM:      .section        .debug$H,"dr"
 ; ASM-NEXT: .p2align        2
 ; ASM-NEXT: .long   20171205                # Magic
-; ASM-NEXT: .short  0                       # Section Version
+; ASM-NEXT: .short  1                       # Section Version
 ; ASM-NEXT: .short  2                       # Hash Algorithm
 ; ASM-NEXT: .byte   0x0f, 0xdf, 0x2c, 0xe0  # 0x1000 [0FDF2CE06172DBE8]
 ; ASM-NEXT: .byte   0x61, 0x72, 0xdb, 0xe8
 ; ASM-NEXT: .byte   0xb5, 0xe1, 0xc8, 0x32  # 0x1001 [B5E1C8329B9F4E7F]
 ; ASM-NEXT: .byte   0x9b, 0x9f, 0x4e, 0x7f
 ; ASM-NEXT: .byte   0x1e, 0xe1, 0x39, 0x80  # 0x1002 [1EE1398011AA4BE1]
+; ASM:      .byte   0xee, 0x63, 0x29, 0xa0  # 0x1014 [EE6329A02D9F4959]
+; ASM-NEXT: .byte   0x2d, 0x9f, 0x49, 0x59
+; ASM-NEXT: .byte   0x08, 0x70, 0x1f        # Item bits

@@ -15,6 +15,7 @@
 #define LLVM_OBJECTYAML_CODEVIEWYAMLTYPEHASHING_H
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/BinaryFormat/COFF.h"
 #include "llvm/DebugInfo/CodeView/TypeHashing.h"
 #include "llvm/ObjectYAML/YAML.h"
 #include "llvm/Support/Allocator.h"
@@ -39,13 +40,15 @@ struct GlobalHash {
 };
 
 struct DebugHSection {
-  uint32_t Magic;
+  yaml::Hex32 Magic = COFF::DEBUG_HASHES_SECTION_MAGIC;
   uint16_t Version;
   uint16_t HashAlgorithm;
   std::vector<GlobalHash> Hashes;
+  // Since version 1, a bit per hash, set if the type record is an ID record.
+  std::optional<yaml::BinaryRef> ItemBits;
 };
 
-LLVM_ABI DebugHSection fromDebugH(ArrayRef<uint8_t> DebugH);
+LLVM_ABI std::optional<DebugHSection> fromDebugH(ArrayRef<uint8_t> DebugH);
 LLVM_ABI ArrayRef<uint8_t> toDebugH(const DebugHSection &DebugH,
                                     BumpPtrAllocator &Alloc);
 
