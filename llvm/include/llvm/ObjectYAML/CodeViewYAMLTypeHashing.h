@@ -43,6 +43,8 @@ struct DebugHSection {
   uint16_t Version;
   uint16_t HashAlgorithm;
   std::vector<GlobalHash> Hashes;
+  // Since version 1, a bit per hash, set if the type record is an ID record.
+  std::optional<yaml::BinaryRef> ItemBits;
 };
 
 LLVM_ABI DebugHSection fromDebugH(ArrayRef<uint8_t> DebugH);

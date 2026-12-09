@@ -1,0 +1,40 @@
+# RUN: yaml2obj %s -o %t.obj
+# RUN: obj2yaml %t.obj | FileCheck %s
+
+# Since version 1, the hashes of .debug$H are followed by a bit for each type
+# record, set if it is an ID record. 9 hashes have 2 bytes of bits.
+
+# CHECK:      - Name:            '.debug$H'
+# CHECK:        SectionData:     C5C9330101000200A100000000000000A200000000000000A300000000000000A400000000000000A500000000000000A600000000000000A700000000000000A800000000000000A9000000000000001A01
+# CHECK-NEXT:   GlobalHashes:
+# CHECK-NEXT:     Version:         1
+# CHECK-NEXT:     HashAlgorithm:   2
+# CHECK-NEXT:     HashValues:
+# CHECK-NEXT:       - A100000000000000
+# CHECK:            - A900000000000000
+# CHECK-NEXT:     ItemBits:        1A01
+
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  Characteristics: [  ]
+sections:
+  - Name:            '.debug$H'
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_DISCARDABLE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    GlobalHashes:
+      Version:         1
+      HashAlgorithm:   2
+      HashValues:
+        - A100000000000000
+        - A200000000000000
+        - A300000000000000
+        - A400000000000000
+        - A500000000000000
+        - A600000000000000
+        - A700000000000000
+        - A800000000000000
+        - A900000000000000
+      ItemBits:        1A01
+symbols:
+...
