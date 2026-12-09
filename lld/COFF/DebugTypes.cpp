@@ -1168,6 +1168,26 @@ TypeMerger::TypeMerger(COFFLinkerContext &c, llvm::BumpPtrAllocator &alloc)
 
 TypeMerger::~TypeMerger() = default;
 
+// Run fn on each source in parallel, largest first by sizeOf. The sizes vary a
+// lot, and a large source left for the end of a parallelFor would keep the
+// other threads idle.
+static void parallelForLargestFirst(ArrayRef<TpiSource *> sources,
+                                    function_ref<size_t(TpiSource *)> sizeOf,
+                                    function_ref<void(TpiSource *)> fn) {
+  std::vector<TpiSource *> order(sources.begin(), sources.end());
+  llvm::stable_sort(
+      order, [&](TpiSource *a, TpiSource *b) { return sizeOf(a) > sizeOf(b); });
+  std::atomic<size_t> next = 0;
+  parallelFor(
+      0,
+      std::min<size_t>(order.size(), parallel::strategy.compute_thread_count()),
+      [&](size_t) {
+        for (size_t i;
+             (i = next.fetch_add(1, std::memory_order_relaxed)) < order.size();)
+          fn(order[i]);
+      });
+}
+
 // In large links, the type records and their ghashes make up most of the
 // input bytes, and they are not read after type merging. Let the OS drop their
 // pages from memory as soon as they are not needed for a while: this lowers
@@ -1192,12 +1212,15 @@ void TypeMerger::mergeTypesWithGHash(
     ScopedTimer t1(ctx.loadGHashTimer);
     parallelForEach(dependencySources,
                     [&](TpiSource *source) { source->loadGHashes(); });
-    parallelForEach(objectSources, [&](TpiSource *source) {
-      source->loadGHashes();
-      // The type records are only read again by remapTpiWithGHashes(), one
-      // object at a time.
-      dontNeedTypeInputs(ctx, source, /*andGHashes=*/false);
-    });
+    parallelForLargestFirst(
+        objectSources,
+        [](TpiSource *source) { return source->file->debugTypes.size(); },
+        [&](TpiSource *source) {
+          source->loadGHashes();
+          // The type records are only read again by remapTpiWithGHashes(),
+          // one object at a time.
+          dontNeedTypeInputs(ctx, source, /*andGHashes=*/false);
+        });
   }
   checkpointMemory(ctx, "Type hashes ready");
 
@@ -1242,10 +1265,10 @@ void TypeMerger::mergeTypesWithGHash(
     // insertion position. Because the table does not rehash, the position will
     // not change under insertion. After insertion is done, the value of the
     // cell can be read to retrieve the final PDB type index.
-    parallelFor(0, ctx.tpiSourceList.size(), [&](size_t tpiSrcIdx) {
+    auto insert = [&](TpiSource *source) {
       if (table.full.load(std::memory_order_relaxed))
         return;
-      TpiSource *source = ctx.tpiSourceList[tpiSrcIdx];
+      uint32_t tpiSrcIdx = source->tpiSrcIdx;
       source->indexMapStorage.resize(source->ghashes.size());
       uint32_t numClaimed = 0;
       for (uint32_t i = 0, e = source->ghashes.size(); i < e; i++) {
@@ -1268,7 +1291,10 @@ void TypeMerger::mergeTypesWithGHash(
         source->indexMapStorage[i] = TypeIndex::fromArrayIndex(cellIdx);
       }
       table.addFilled(numClaimed);
-    });
+    };
+    parallelForLargestFirst(
+        ctx.tpiSourceList,
+        [](TpiSource *source) { return source->ghashes.size(); }, insert);
 
     if (!table.full)
       break;
