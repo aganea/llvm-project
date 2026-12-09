@@ -1,0 +1,52 @@
+Version 1 of .debug$H has a bit for each type record after the hashes, set if
+the record is an ID record. Check that lld reads them instead of the records,
+and that the PDB is the same with version 0, version 1 and without ghash.
+
+The input was made with obj2yaml from this program, compiled with
+"clang --target=x86_64-pc-windows-msvc -g -gcodeview-ghash", and its .debug$H
+section data was split into [[VERSION]] and [[BITS]]:
+
+  struct Foo {
+    explicit Foo(int x) : X(x) {}
+    int method() { return X * 2; }
+    int X;
+  };
+  int func(const Foo &f) { return f.X; }
+  int main(int argc, char **argv) {
+    Foo f(argc);
+    return func(f) + f.method();
+  }
+
+RUN: yaml2obj %p/Inputs/pdb-ghash-item-bits.yaml -o %t.v1.obj
+RUN: yaml2obj -DVERSION=0000 -DBITS= %p/Inputs/pdb-ghash-item-bits.yaml \
+RUN:   -o %t.v0.obj
+RUN: lld-link /debug:ghash /entry:main /nodefaultlib %t.v1.obj \
+RUN:   /out:%t.v1.exe /pdb:%t.v1.pdb
+RUN: lld-link /debug:ghash /entry:main /nodefaultlib %t.v0.obj \
+RUN:   /out:%t.v0.exe /pdb:%t.v0.pdb
+RUN: lld-link /debug:noghash /entry:main /nodefaultlib %t.v1.obj \
+RUN:   /out:%t.noghash.exe /pdb:%t.noghash.pdb
+RUN: llvm-pdbutil dump -types -ids %t.v1.pdb > %t.v1.txt
+RUN: llvm-pdbutil dump -types -ids %t.v0.pdb > %t.v0.txt
+RUN: llvm-pdbutil dump -types -ids %t.noghash.pdb > %t.noghash.txt
+RUN: diff %t.v1.txt %t.v0.txt
+RUN: diff %t.v1.txt %t.noghash.txt
+RUN: FileCheck %s < %t.v1.txt
+
+CHECK:      Types (IPI Stream)
+CHECK:      LF_BUILDINFO
+CHECK-NEXT:   0x1006: `C:\src`
+CHECK-NEXT:   0x1008: ``
+CHECK-NEXT:   0x1007: `itembits.cpp`
+
+The bits are used as they are: with all of them clear, the ID records are
+numbered as types, so the references to them are wrong.
+
+RUN: yaml2obj -DBITS=00000000 %p/Inputs/pdb-ghash-item-bits.yaml \
+RUN:   -o %t.nobits.obj
+RUN: lld-link /debug:ghash /entry:main /nodefaultlib %t.nobits.obj \
+RUN:   /out:%t.nobits.exe /pdb:%t.nobits.pdb
+RUN: llvm-pdbutil dump -ids %t.nobits.pdb | FileCheck --check-prefix=NOBITS %s
+
+NOBITS:     LF_BUILDINFO
+NOBITS-NOT:   `C:\src`

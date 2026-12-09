@@ -114,6 +114,8 @@ public:
 
   const TpiKind kind;
   bool ownedGHashes = true;
+  // Set if loadGHashes() read the type records.
+  bool loadReadTypes = true;
   uint32_t tpiSrcIdx = 0;
 
   /// The index (zero based, not 0x1000-based) of the LF_ENDPRECOMP record in
