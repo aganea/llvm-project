@@ -154,6 +154,37 @@ static bool isCrtend(StringRef s) {
 // (a limited resource on Windows) for the duration that the future is pending.
 using MBErrPair = std::pair<std::unique_ptr<MemoryBuffer>, std::error_code>;
 
+// Objects are parsed one after the other, and parsing starts with the section
+// headers and the symbol and string tables. Read one byte of each of their
+// pages ahead of the parse, so that the page faults that map them into the
+// process are taken on this thread rather than serially by the parser. This
+// helps even when the file is in the OS cache, unlike /prefetch-inputs.
+static void touchObjectTables(MemoryBufferRef mb) {
+  if (identify_magic(mb.getBuffer()) != file_magic::coff_object)
+    return;
+  Expected<std::unique_ptr<COFFObjectFile>> obj = COFFObjectFile::create(mb);
+  if (!obj) {
+    // The parser reports the error.
+    consumeError(obj.takeError());
+    return;
+  }
+  auto touch = [](const void *data, size_t size) {
+    const volatile char *p = static_cast<const char *>(data);
+    for (size_t i = 0; i < size; i += 4096)
+      (void)p[i];
+  };
+  if (uint32_t n = (*obj)->getNumberOfSections()) {
+    if (Expected<const coff_section *> sec = (*obj)->getSection(1))
+      touch(*sec, n * sizeof(coff_section));
+    else
+      consumeError(sec.takeError());
+  }
+  touch(reinterpret_cast<const void *>((*obj)->getSymbolTable()),
+        (*obj)->getNumberOfSymbols() * (*obj)->getSymbolTableEntrySize());
+  StringRef strtab = (*obj)->getStringTable();
+  touch(strtab.data(), strtab.size());
+}
+
 // Create a std::future that opens and maps a file using the best strategy for
 // the host platform.
 static std::future<MBErrPair> createFutureForFile(std::string path,
@@ -174,6 +205,8 @@ static std::future<MBErrPair> createFutureForFile(std::string path,
     // Prefetch memory pages in the background as we will need them soon enough.
     if (prefetchInputs)
       (*mbOrErr)->willNeedIfMmap();
+    if (strategy == std::launch::async)
+      touchObjectTables((*mbOrErr)->getMemBufferRef());
     return MBErrPair{std::move(*mbOrErr), std::error_code()};
   });
 }
