@@ -1,0 +1,903 @@
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  TimeDateStamp:   0
+  Characteristics: [  ]
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       16
+    SectionData:     5048890C24488B04248B0059C30F1F00564883EC40C7442434000000004889542438894C24308B542430488D4C242CE800000000488D4C242CE80000000089C6488D4C242CE80000000001C689F04883C4405EC3
+    SizeOfRawData:   84
+    Relocations:
+      - VirtualAddress:  48
+        SymbolName:      '??0Foo@@QEAA@H@Z'
+        Type:            IMAGE_REL_AMD64_REL32
+      - VirtualAddress:  58
+        SymbolName:      '?func@@YAHAEBUFoo@@@Z'
+        Type:            IMAGE_REL_AMD64_REL32
+      - VirtualAddress:  70
+        SymbolName:      '?method@Foo@@QEAAHXZ'
+        Type:            IMAGE_REL_AMD64_REL32
+  - Name:            .data
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE ]
+    Alignment:       4
+    SectionData:     ''
+  - Name:            .bss
+    Characteristics: [ IMAGE_SCN_CNT_UNINITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE ]
+    Alignment:       4
+    SectionData:     ''
+  - Name:            .xdata
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     '01010100010200000105020005720160'
+    SizeOfRawData:   16
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_LNK_COMDAT, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       16
+    SectionData:     4883EC108954240448894C2408488B4424088B4C240489084883C410C3
+    SizeOfRawData:   29
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_LNK_COMDAT, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       16
+    SectionData:     5048890C24488B04248B00D1E059C3
+    SizeOfRawData:   15
+  - Name:            '.debug$S'
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_DISCARDABLE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     04000000F10000003800000016000111000000006974656D626974732E6F626A000000001E003C1101000000D0000000000000000000C05D000000000000636C616E6700F10000006C0000002A0047110000000000000000000000000D00000000000000000000000E100000000000000000C066756E63001E001210080000000000000000000000000000000000000000000060010000000A003E1102100000010066000E00421100000000050000000000080002004F11F20000002000000000000000000000000D0000000000000001000000140000000000000007000000F1000000AC0000002A00471100000000000000000000000044000000000000000000000012100000000000000000C06D61696E001E001210400000000000000000000000080000000000000000000060010000000E003E117400000001006172676300000E004211300000002600000000002E000E003E110F10000001006172677600000E004211380000002600000000002E000A003E110B100000000066000E0042112C0000002600000000002E0002004F11F2000000300000000000000000000000440000000000000003000000240000000000000009000000160000000A000000240000000B000000F10000000C0000000A0008110B100000466F6F00F40000001800000001000000100127D3E4F370A4C12C81BF9D117FA661460000F30000001800000000433A5C7372635C6974656D626974732E63707000000000F10000000800000006004C1119100000
+    Subsections:
+      - !Symbols
+        Records:
+          - Kind:            S_OBJNAME
+            ObjNameSym:
+              Signature:       0
+              ObjectName:      itembits.obj
+          - Kind:            S_COMPILE3
+            Compile3Sym:
+              Flags:           [  ]
+              Language:        Cpp
+              Machine:         X64
+              FrontendMajor:   0
+              FrontendMinor:   0
+              FrontendBuild:   0
+              FrontendQFE:     0
+              BackendMajor:    24000
+              BackendMinor:    0
+              BackendBuild:    0
+              BackendQFE:      0
+              Version:         clang
+      - !Symbols
+        Records:
+          - Kind:            S_GPROC32_ID
+            ProcSym:
+              CodeSize:        13
+              DbgStart:        0
+              DbgEnd:          0
+              FunctionType:    4110
+              Flags:           [ IsNoInline, HasOptimizedDebugInfo ]
+              DisplayName:     func
+          - Kind:            S_FRAMEPROC
+            FrameProcSym:
+              TotalFrameBytes: 8
+              PaddingFrameBytes: 0
+              OffsetToPadding: 0
+              BytesOfCalleeSavedRegisters: 0
+              OffsetOfExceptionHandler: 0
+              SectionIdOfExceptionHandler: 0
+              Flags:           [ SafeBuffers ]
+              LocalFramePtrReg: StackPtr
+              ParamFramePtrReg: StackPtr
+          - Kind:            S_LOCAL
+            LocalSym:
+              Type:            4098
+              Flags:           [ IsParameter ]
+              VarName:         f
+          - Kind:            S_DEFRANGE_FRAMEPOINTER_REL
+            DefRangeFramePointerRelSym:
+              Offset:          0
+              Range:
+                OffsetStart:     5
+                ISectStart:      0
+                Range:           8
+              Gaps:            []
+          - Kind:            S_PROC_ID_END
+            ScopeEndSym:     {}
+      - !Lines
+        CodeSize:        13
+        Flags:           [  ]
+        RelocOffset:     0
+        RelocSegment:    0
+        Blocks:
+          - FileName:        'C:\src\itembits.cpp'
+            Lines:
+              - Offset:          0
+                LineStart:       7
+                IsStatement:     false
+                EndDelta:        0
+            Columns:         []
+      - !Symbols
+        Records:
+          - Kind:            S_GPROC32_ID
+            ProcSym:
+              CodeSize:        68
+              DbgStart:        0
+              DbgEnd:          0
+              FunctionType:    4114
+              Flags:           [ IsNoInline, HasOptimizedDebugInfo ]
+              DisplayName:     main
+          - Kind:            S_FRAMEPROC
+            FrameProcSym:
+              TotalFrameBytes: 64
+              PaddingFrameBytes: 0
+              OffsetToPadding: 0
+              BytesOfCalleeSavedRegisters: 8
+              OffsetOfExceptionHandler: 0
+              SectionIdOfExceptionHandler: 0
+              Flags:           [ SafeBuffers ]
+              LocalFramePtrReg: StackPtr
+              ParamFramePtrReg: StackPtr
+          - Kind:            S_LOCAL
+            LocalSym:
+              Type:            116
+              Flags:           [ IsParameter ]
+              VarName:         argc
+          - Kind:            S_DEFRANGE_FRAMEPOINTER_REL
+            DefRangeFramePointerRelSym:
+              Offset:          48
+              Range:
+                OffsetStart:     38
+                ISectStart:      0
+                Range:           46
+              Gaps:            []
+          - Kind:            S_LOCAL
+            LocalSym:
+              Type:            4111
+              Flags:           [ IsParameter ]
+              VarName:         argv
+          - Kind:            S_DEFRANGE_FRAMEPOINTER_REL
+            DefRangeFramePointerRelSym:
+              Offset:          56
+              Range:
+                OffsetStart:     38
+                ISectStart:      0
+                Range:           46
+              Gaps:            []
+          - Kind:            S_LOCAL
+            LocalSym:
+              Type:            4107
+              Flags:           [  ]
+              VarName:         f
+          - Kind:            S_DEFRANGE_FRAMEPOINTER_REL
+            DefRangeFramePointerRelSym:
+              Offset:          44
+              Range:
+                OffsetStart:     38
+                ISectStart:      0
+                Range:           46
+              Gaps:            []
+          - Kind:            S_PROC_ID_END
+            ScopeEndSym:     {}
+      - !Lines
+        CodeSize:        68
+        Flags:           [  ]
+        RelocOffset:     0
+        RelocSegment:    0
+        Blocks:
+          - FileName:        'C:\src\itembits.cpp'
+            Lines:
+              - Offset:          0
+                LineStart:       9
+                IsStatement:     false
+                EndDelta:        0
+              - Offset:          22
+                LineStart:       10
+                IsStatement:     false
+                EndDelta:        0
+              - Offset:          36
+                LineStart:       11
+                IsStatement:     false
+                EndDelta:        0
+            Columns:         []
+      - !Symbols
+        Records:
+          - Kind:            S_UDT
+            UDTSym:
+              Type:            4107
+              UDTName:         Foo
+      - !FileChecksums
+        Checksums:
+          - FileName:        'C:\src\itembits.cpp'
+            Kind:            MD5
+            Checksum:        27D3E4F370A4C12C81BF9D117FA66146
+      - !StringTable
+        Strings:
+          - 'C:\src\itembits.cpp'
+          - ''
+          - ''
+          - ''
+      - !Symbols
+        Records:
+          - Kind:            S_BUILDINFO
+            BuildInfoSym:
+              BuildId:         4121
+    SizeOfRawData:   560
+    Relocations:
+      - VirtualAddress:  108
+        SymbolName:      '?func@@YAHAEBUFoo@@@Z'
+        Type:            IMAGE_REL_AMD64_SECREL
+      - VirtualAddress:  112
+        SymbolName:      '?func@@YAHAEBUFoo@@@Z'
+        Type:            IMAGE_REL_AMD64_SECTION
+      - VirtualAddress:  172
+        SymbolTableIndex: 0
+        Type:            IMAGE_REL_AMD64_SECREL
+      - VirtualAddress:  176
+        SymbolTableIndex: 0
+        Type:            IMAGE_REL_AMD64_SECTION
+      - VirtualAddress:  192
+        SymbolName:      '?func@@YAHAEBUFoo@@@Z'
+        Type:            IMAGE_REL_AMD64_SECREL
+      - VirtualAddress:  196
+        SymbolName:      '?func@@YAHAEBUFoo@@@Z'
+        Type:            IMAGE_REL_AMD64_SECTION
+      - VirtualAddress:  264
+        SymbolName:      main
+        Type:            IMAGE_REL_AMD64_SECREL
+      - VirtualAddress:  268
+        SymbolName:      main
+        Type:            IMAGE_REL_AMD64_SECTION
+      - VirtualAddress:  332
+        SymbolTableIndex: 0
+        Type:            IMAGE_REL_AMD64_SECREL
+      - VirtualAddress:  336
+        SymbolTableIndex: 0
+        Type:            IMAGE_REL_AMD64_SECTION
+      - VirtualAddress:  364
+        SymbolTableIndex: 0
+        Type:            IMAGE_REL_AMD64_SECREL
+      - VirtualAddress:  368
+        SymbolTableIndex: 0
+        Type:            IMAGE_REL_AMD64_SECTION
+      - VirtualAddress:  392
+        SymbolTableIndex: 0
+        Type:            IMAGE_REL_AMD64_SECREL
+      - VirtualAddress:  396
+        SymbolTableIndex: 0
+        Type:            IMAGE_REL_AMD64_SECTION
+      - VirtualAddress:  412
+        SymbolName:      main
+        Type:            IMAGE_REL_AMD64_SECREL
+      - VirtualAddress:  416
+        SymbolName:      main
+        Type:            IMAGE_REL_AMD64_SECTION
+  - Name:            '.debug$T'
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_DISCARDABLE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     0400000022000515000080020000000000000000000000000000466F6F002E3F4155466F6F4040000A000110001000000100F2F10A000210011000002C0001000A00011201000000021000000E0008107400000000000100031000000A000210001000000C0401000A00011201000000740000001A00091003000000001000000510000000020100061000000000000006000112000000001A0009107400000000100000051000000000000008100000000000002A0003120D15030074000000000058001115030007100000466F6F0011150300091000006D6574686F6400F122000515030002020A10000000000000000000000400466F6F002E3F4155466F6F4040001A00051600000000433A5C7372635C6974656D626974732E637070000E0006160B1000000C1000000100000012000116000000000410000066756E6300F3F2F10A000210700600000C0001000E00011202000000740000000F1000000E0008107400000000000200101000001200011600000000111000006D61696E00F3F2F10E0002160010000007100000466F6F000A000210001000000C0001001200021600100000091000006D6574686F6400F10E00051600000000433A5C73726300F116000516000000006974656D626974732E63707000F3F2F10A0005160000000000F3F2F11A00031605001610000018100000171000001810000018100000F2F1
+    Types:
+      - Kind:            LF_STRUCTURE
+        Class:
+          MemberCount:     0
+          Options:         [ None, ForwardReference, HasUniqueName ]
+          FieldList:       0
+          Name:            Foo
+          UniqueName:      '.?AUFoo@@'
+          DerivationList:  0
+          VTableShape:     0
+          Size:            0
+      - Kind:            LF_MODIFIER
+        Modifier:
+          ModifiedType:    4096
+          Modifiers:       [ None, Const ]
+      - Kind:            LF_POINTER
+        Pointer:
+          ReferentType:    4097
+          Attrs:           65580
+      - Kind:            LF_ARGLIST
+        ArgList:
+          ArgIndices:      [ 4098 ]
+      - Kind:            LF_PROCEDURE
+        Procedure:
+          ReturnType:      116
+          CallConv:        NearC
+          Options:         [ None ]
+          ParameterCount:  1
+          ArgumentList:    4099
+      - Kind:            LF_POINTER
+        Pointer:
+          ReferentType:    4096
+          Attrs:           66572
+      - Kind:            LF_ARGLIST
+        ArgList:
+          ArgIndices:      [ 116 ]
+      - Kind:            LF_MFUNCTION
+        MemberFunction:
+          ReturnType:      3
+          ClassType:       4096
+          ThisType:        4101
+          CallConv:        NearC
+          Options:         [ None, Constructor ]
+          ParameterCount:  1
+          ArgumentList:    4102
+          ThisPointerAdjustment: 0
+      - Kind:            LF_ARGLIST
+        ArgList:
+          ArgIndices:      [  ]
+      - Kind:            LF_MFUNCTION
+        MemberFunction:
+          ReturnType:      116
+          ClassType:       4096
+          ThisType:        4101
+          CallConv:        NearC
+          Options:         [ None ]
+          ParameterCount:  0
+          ArgumentList:    4104
+          ThisPointerAdjustment: 0
+      - Kind:            LF_FIELDLIST
+        FieldList:
+          - Kind:            LF_MEMBER
+            DataMember:
+              Attrs:           3
+              Type:            116
+              FieldOffset:     0
+              Name:            X
+          - Kind:            LF_ONEMETHOD
+            OneMethod:
+              Type:            4103
+              Attrs:           3
+              VFTableOffset:   -1
+              Name:            Foo
+          - Kind:            LF_ONEMETHOD
+            OneMethod:
+              Type:            4105
+              Attrs:           3
+              VFTableOffset:   -1
+              Name:            method
+      - Kind:            LF_STRUCTURE
+        Class:
+          MemberCount:     3
+          Options:         [ None, HasConstructorOrDestructor, HasUniqueName ]
+          FieldList:       4106
+          Name:            Foo
+          UniqueName:      '.?AUFoo@@'
+          DerivationList:  0
+          VTableShape:     0
+          Size:            4
+      - Kind:            LF_STRING_ID
+        StringId:
+          Id:              0
+          String:          'C:\src\itembits.cpp'
+      - Kind:            LF_UDT_SRC_LINE
+        UdtSourceLine:
+          UDT:             4107
+          SourceFile:      4108
+          LineNumber:      1
+      - Kind:            LF_FUNC_ID
+        FuncId:
+          ParentScope:     0
+          FunctionType:    4100
+          Name:            func
+      - Kind:            LF_POINTER
+        Pointer:
+          ReferentType:    1648
+          Attrs:           65548
+      - Kind:            LF_ARGLIST
+        ArgList:
+          ArgIndices:      [ 116, 4111 ]
+      - Kind:            LF_PROCEDURE
+        Procedure:
+          ReturnType:      116
+          CallConv:        NearC
+          Options:         [ None ]
+          ParameterCount:  2
+          ArgumentList:    4112
+      - Kind:            LF_FUNC_ID
+        FuncId:
+          ParentScope:     0
+          FunctionType:    4113
+          Name:            main
+      - Kind:            LF_MFUNC_ID
+        MemberFuncId:
+          ClassType:       4096
+          FunctionType:    4103
+          Name:            Foo
+      - Kind:            LF_POINTER
+        Pointer:
+          ReferentType:    4096
+          Attrs:           65548
+      - Kind:            LF_MFUNC_ID
+        MemberFuncId:
+          ClassType:       4096
+          FunctionType:    4105
+          Name:            method
+      - Kind:            LF_STRING_ID
+        StringId:
+          Id:              0
+          String:          'C:\src'
+      - Kind:            LF_STRING_ID
+        StringId:
+          Id:              0
+          String:          itembits.cpp
+      - Kind:            LF_STRING_ID
+        StringId:
+          Id:              0
+          String:          ''
+      - Kind:            LF_BUILDINFO
+        BuildInfo:
+          ArgIndices:      [ 4118, 4120, 4119, 4120, 4120 ]
+    SizeOfRawData:   516
+  - Name:            '.debug$H'
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_DISCARDABLE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     C5C93301[[VERSION=0100]]02008F2D2AE45F6E79E8A1CE292A008C8C75B35DC3E8AFD6EB38FCAA9C1369AD4EA73FFF3340A2656D5FA1F5BF7FB62B8997B80E576695CC15F9AB4D809FBE4A4036AFF81B6AE460D9083B48922DA3EEF3BA9C8902A24B561BEC79EA510D41FDE64DBFF2795772F4337A68D4CB85C60682DFF82900F134E917432C4626C48AD3269C4A0D9068C336741BFEA5806F979C68C7424DDDC052159505F51B6B1E662E20ABA66BDA67ACA119D06962A2F655EC10C4F654F718B9DE66B8F4AB5605A94ABAEA55A48E0466FDCDA6B8FC3EC223EFF73A[[BITS=0070EC03]]
+  - Name:            .pdata
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     000000000D00000000000000100000005400000008000000
+    SizeOfRawData:   24
+    Relocations:
+      - VirtualAddress:  0
+        SymbolTableIndex: 0
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  4
+        SymbolTableIndex: 0
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  8
+        SymbolTableIndex: 6
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  12
+        SymbolTableIndex: 0
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  16
+        SymbolTableIndex: 0
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  20
+        SymbolTableIndex: 6
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+  - Name:            .xdata
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_LNK_COMDAT, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     '0104010004120000'
+    SizeOfRawData:   8
+  - Name:            .xdata
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_LNK_COMDAT, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     '0101010001020000'
+    SizeOfRawData:   8
+  - Name:            '.debug$S'
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_LNK_COMDAT, IMAGE_SCN_MEM_DISCARDABLE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     04000000F1000000900000002E0047110000000000000000000000001D000000000000000000000013100000000000000000C0466F6F3A3A466F6F001E001210100000000000000000000000000000000000000000000060010000000E003E111410000001007468697300000E004211080000001200000000000B000A003E1174000000010078000E004211040000001200000000000B0002004F11F20000002000000000000000000000001D0000000000000001000000140000000000000002000000
+    Subsections:
+      - !Symbols
+        Records:
+          - Kind:            S_GPROC32_ID
+            ProcSym:
+              CodeSize:        29
+              DbgStart:        0
+              DbgEnd:          0
+              FunctionType:    4115
+              Flags:           [ IsNoInline, HasOptimizedDebugInfo ]
+              DisplayName:     'Foo::Foo'
+          - Kind:            S_FRAMEPROC
+            FrameProcSym:
+              TotalFrameBytes: 16
+              PaddingFrameBytes: 0
+              OffsetToPadding: 0
+              BytesOfCalleeSavedRegisters: 0
+              OffsetOfExceptionHandler: 0
+              SectionIdOfExceptionHandler: 0
+              Flags:           [ SafeBuffers ]
+              LocalFramePtrReg: StackPtr
+              ParamFramePtrReg: StackPtr
+          - Kind:            S_LOCAL
+            LocalSym:
+              Type:            4116
+              Flags:           [ IsParameter ]
+              VarName:         this
+          - Kind:            S_DEFRANGE_FRAMEPOINTER_REL
+            DefRangeFramePointerRelSym:
+              Offset:          8
+              Range:
+                OffsetStart:     18
+                ISectStart:      0
+                Range:           11
+              Gaps:            []
+          - Kind:            S_LOCAL
+            LocalSym:
+              Type:            116
+              Flags:           [ IsParameter ]
+              VarName:         x
+          - Kind:            S_DEFRANGE_FRAMEPOINTER_REL
+            DefRangeFramePointerRelSym:
+              Offset:          4
+              Range:
+                OffsetStart:     18
+                ISectStart:      0
+                Range:           11
+              Gaps:            []
+          - Kind:            S_PROC_ID_END
+            ScopeEndSym:     {}
+      - !Lines
+        CodeSize:        29
+        Flags:           [  ]
+        RelocOffset:     0
+        RelocSegment:    0
+        Blocks:
+          - FileName:        'C:\src\itembits.cpp'
+            Lines:
+              - Offset:          0
+                LineStart:       2
+                IsStatement:     false
+                EndDelta:        0
+            Columns:         []
+    SizeOfRawData:   196
+    Relocations:
+      - VirtualAddress:  44
+        SymbolName:      '??0Foo@@QEAA@H@Z'
+        Type:            IMAGE_REL_AMD64_SECREL
+      - VirtualAddress:  48
+        SymbolName:      '??0Foo@@QEAA@H@Z'
+        Type:            IMAGE_REL_AMD64_SECTION
+      - VirtualAddress:  116
+        SymbolTableIndex: 8
+        Type:            IMAGE_REL_AMD64_SECREL
+      - VirtualAddress:  120
+        SymbolTableIndex: 8
+        Type:            IMAGE_REL_AMD64_SECTION
+      - VirtualAddress:  144
+        SymbolTableIndex: 8
+        Type:            IMAGE_REL_AMD64_SECREL
+      - VirtualAddress:  148
+        SymbolTableIndex: 8
+        Type:            IMAGE_REL_AMD64_SECTION
+      - VirtualAddress:  164
+        SymbolName:      '??0Foo@@QEAA@H@Z'
+        Type:            IMAGE_REL_AMD64_SECREL
+      - VirtualAddress:  168
+        SymbolName:      '??0Foo@@QEAA@H@Z'
+        Type:            IMAGE_REL_AMD64_SECTION
+  - Name:            '.debug$S'
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_LNK_COMDAT, IMAGE_SCN_MEM_DISCARDABLE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     04000000F100000078000000320047110000000000000000000000000F000000000000000000000015100000000000000000C0466F6F3A3A6D6574686F6400001E001210080000000000000000000000000000000000000000000060010000000E003E111410000001007468697300000E00421100000000090000000000060002004F11F20000002000000000000000000000000F0000000000000001000000140000000000000003000000
+    Subsections:
+      - !Symbols
+        Records:
+          - Kind:            S_GPROC32_ID
+            ProcSym:
+              CodeSize:        15
+              DbgStart:        0
+              DbgEnd:          0
+              FunctionType:    4117
+              Flags:           [ IsNoInline, HasOptimizedDebugInfo ]
+              DisplayName:     'Foo::method'
+          - Kind:            S_FRAMEPROC
+            FrameProcSym:
+              TotalFrameBytes: 8
+              PaddingFrameBytes: 0
+              OffsetToPadding: 0
+              BytesOfCalleeSavedRegisters: 0
+              OffsetOfExceptionHandler: 0
+              SectionIdOfExceptionHandler: 0
+              Flags:           [ SafeBuffers ]
+              LocalFramePtrReg: StackPtr
+              ParamFramePtrReg: StackPtr
+          - Kind:            S_LOCAL
+            LocalSym:
+              Type:            4116
+              Flags:           [ IsParameter ]
+              VarName:         this
+          - Kind:            S_DEFRANGE_FRAMEPOINTER_REL
+            DefRangeFramePointerRelSym:
+              Offset:          0
+              Range:
+                OffsetStart:     9
+                ISectStart:      0
+                Range:           6
+              Gaps:            []
+          - Kind:            S_PROC_ID_END
+            ScopeEndSym:     {}
+      - !Lines
+        CodeSize:        15
+        Flags:           [  ]
+        RelocOffset:     0
+        RelocSegment:    0
+        Blocks:
+          - FileName:        'C:\src\itembits.cpp'
+            Lines:
+              - Offset:          0
+                LineStart:       3
+                IsStatement:     false
+                EndDelta:        0
+            Columns:         []
+    SizeOfRawData:   172
+    Relocations:
+      - VirtualAddress:  44
+        SymbolName:      '?method@Foo@@QEAAHXZ'
+        Type:            IMAGE_REL_AMD64_SECREL
+      - VirtualAddress:  48
+        SymbolName:      '?method@Foo@@QEAAHXZ'
+        Type:            IMAGE_REL_AMD64_SECTION
+      - VirtualAddress:  120
+        SymbolTableIndex: 13
+        Type:            IMAGE_REL_AMD64_SECREL
+      - VirtualAddress:  124
+        SymbolTableIndex: 13
+        Type:            IMAGE_REL_AMD64_SECTION
+      - VirtualAddress:  140
+        SymbolName:      '?method@Foo@@QEAAHXZ'
+        Type:            IMAGE_REL_AMD64_SECREL
+      - VirtualAddress:  144
+        SymbolName:      '?method@Foo@@QEAAHXZ'
+        Type:            IMAGE_REL_AMD64_SECTION
+  - Name:            .pdata
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_LNK_COMDAT, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     000000001D00000000000000
+    SizeOfRawData:   12
+    Relocations:
+      - VirtualAddress:  0
+        SymbolTableIndex: 8
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  4
+        SymbolTableIndex: 8
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  8
+        SymbolTableIndex: 11
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+  - Name:            .pdata
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_LNK_COMDAT, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     000000000F00000000000000
+    SizeOfRawData:   12
+    Relocations:
+      - VirtualAddress:  0
+        SymbolTableIndex: 13
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  4
+        SymbolTableIndex: 13
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  8
+        SymbolTableIndex: 16
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+symbols:
+  - Name:            .text
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+    SectionDefinition:
+      Length:          84
+      NumberOfRelocations: 3
+      NumberOfLinenumbers: 0
+      CheckSum:        2349111377
+      Number:          1
+  - Name:            .data
+    Value:           0
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+    SectionDefinition:
+      Length:          0
+      NumberOfRelocations: 0
+      NumberOfLinenumbers: 0
+      CheckSum:        0
+      Number:          2
+  - Name:            .bss
+    Value:           0
+    SectionNumber:   3
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+    SectionDefinition:
+      Length:          0
+      NumberOfRelocations: 0
+      NumberOfLinenumbers: 0
+      CheckSum:        0
+      Number:          3
+  - Name:            .xdata
+    Value:           0
+    SectionNumber:   4
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+    SectionDefinition:
+      Length:          16
+      NumberOfRelocations: 0
+      NumberOfLinenumbers: 0
+      CheckSum:        2920139910
+      Number:          4
+  - Name:            .text
+    Value:           0
+    SectionNumber:   5
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+    SectionDefinition:
+      Length:          29
+      NumberOfRelocations: 0
+      NumberOfLinenumbers: 0
+      CheckSum:        1336417070
+      Number:          5
+      Selection:       IMAGE_COMDAT_SELECT_ANY
+  - Name:            '??0Foo@@QEAA@H@Z'
+    Value:           0
+    SectionNumber:   5
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            .xdata
+    Value:           0
+    SectionNumber:   11
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+    SectionDefinition:
+      Length:          8
+      NumberOfRelocations: 0
+      NumberOfLinenumbers: 0
+      CheckSum:        1668880225
+      Number:          5
+      Selection:       IMAGE_COMDAT_SELECT_ASSOCIATIVE
+  - Name:            .text
+    Value:           0
+    SectionNumber:   6
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+    SectionDefinition:
+      Length:          15
+      NumberOfRelocations: 0
+      NumberOfLinenumbers: 0
+      CheckSum:        343262781
+      Number:          6
+      Selection:       IMAGE_COMDAT_SELECT_ANY
+  - Name:            '?method@Foo@@QEAAHXZ'
+    Value:           0
+    SectionNumber:   6
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            .xdata
+    Value:           0
+    SectionNumber:   12
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+    SectionDefinition:
+      Length:          8
+      NumberOfRelocations: 0
+      NumberOfLinenumbers: 0
+      CheckSum:        448359300
+      Number:          6
+      Selection:       IMAGE_COMDAT_SELECT_ASSOCIATIVE
+  - Name:            '.debug$S'
+    Value:           0
+    SectionNumber:   7
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+    SectionDefinition:
+      Length:          560
+      NumberOfRelocations: 16
+      NumberOfLinenumbers: 0
+      CheckSum:        797688567
+      Number:          7
+  - Name:            '.debug$S'
+    Value:           0
+    SectionNumber:   13
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+    SectionDefinition:
+      Length:          196
+      NumberOfRelocations: 8
+      NumberOfLinenumbers: 0
+      CheckSum:        4187910189
+      Number:          5
+      Selection:       IMAGE_COMDAT_SELECT_ASSOCIATIVE
+  - Name:            '.debug$S'
+    Value:           0
+    SectionNumber:   14
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+    SectionDefinition:
+      Length:          172
+      NumberOfRelocations: 6
+      NumberOfLinenumbers: 0
+      CheckSum:        3447934513
+      Number:          6
+      Selection:       IMAGE_COMDAT_SELECT_ASSOCIATIVE
+  - Name:            '.debug$T'
+    Value:           0
+    SectionNumber:   8
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+    SectionDefinition:
+      Length:          516
+      NumberOfRelocations: 0
+      NumberOfLinenumbers: 0
+      CheckSum:        4190082341
+      Number:          8
+  - Name:            '.debug$H'
+    Value:           0
+    SectionNumber:   9
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+    SectionDefinition:
+      Length:          220
+      NumberOfRelocations: 0
+      NumberOfLinenumbers: 0
+      CheckSum:        3339370169
+      Number:          9
+  - Name:            .pdata
+    Value:           0
+    SectionNumber:   10
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+    SectionDefinition:
+      Length:          24
+      NumberOfRelocations: 6
+      NumberOfLinenumbers: 0
+      CheckSum:        2928754306
+      Number:          10
+  - Name:            .pdata
+    Value:           0
+    SectionNumber:   15
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+    SectionDefinition:
+      Length:          12
+      NumberOfRelocations: 3
+      NumberOfLinenumbers: 0
+      CheckSum:        3887998202
+      Number:          5
+      Selection:       IMAGE_COMDAT_SELECT_ASSOCIATIVE
+  - Name:            .pdata
+    Value:           0
+    SectionNumber:   16
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+    SectionDefinition:
+      Length:          12
+      NumberOfRelocations: 3
+      NumberOfLinenumbers: 0
+      CheckSum:        3642757804
+      Number:          6
+      Selection:       IMAGE_COMDAT_SELECT_ASSOCIATIVE
+  - Name:            '@feat.00'
+    Value:           0
+    SectionNumber:   -1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+  - Name:            '?func@@YAHAEBUFoo@@@Z'
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            main
+    Value:           16
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            .file
+    Value:           0
+    SectionNumber:   -2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_FILE
+    File:            itembits.cpp
+...

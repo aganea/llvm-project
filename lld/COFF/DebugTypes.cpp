@@ -284,16 +284,31 @@ bool TpiSource::remapTypesInSymbolRecord(MutableArrayRef<uint8_t> rec) {
 // if a .debug$H section is in a format that we expect / understand, so that we
 // can ignore any sections which are coincidentally also named .debug$H but do
 // not contain a format we recognize.
+//
+// After the header, version 0 has an 8-byte hash for each type record. Version
+// 1 follows them with a bit for each record, set if it is an ID record, so it
+// has 8 * n + ceil(n / 8) bytes for n records.
+static uint32_t getNumDebugHHashes(const object::debug_h_header &header,
+                                   size_t size) {
+  return header.Version == 0 ? size / 8 : size * 8 / 65;
+}
+
 static bool canUseDebugH(ArrayRef<uint8_t> debugH) {
   if (debugH.size() < sizeof(object::debug_h_header))
     return false;
   auto *header =
       reinterpret_cast<const object::debug_h_header *>(debugH.data());
   debugH = debugH.drop_front(sizeof(object::debug_h_header));
-  return header->Magic == COFF::DEBUG_HASHES_SECTION_MAGIC &&
-         header->Version == 0 &&
-         header->HashAlgorithm == uint16_t(GlobalTypeHashAlg::BLAKE3) &&
-         (debugH.size() % 8 == 0);
+  if (header->Magic != COFF::DEBUG_HASHES_SECTION_MAGIC ||
+      header->HashAlgorithm != uint16_t(GlobalTypeHashAlg::BLAKE3))
+    return false;
+  if (header->Version == 0)
+    return debugH.size() % 8 == 0;
+  if (header->Version == 1) {
+    uint64_t n = getNumDebugHHashes(*header, debugH.size());
+    return debugH.size() == n * 8 + divideCeil(n, 8);
+  }
+  return false;
 }
 
 static std::optional<ArrayRef<uint8_t>> getDebugH(ObjFile *file) {
@@ -310,9 +325,24 @@ static std::optional<ArrayRef<uint8_t>> getDebugH(ObjFile *file) {
 static ArrayRef<GloballyHashedType>
 getHashesFromDebugH(ArrayRef<uint8_t> debugH) {
   assert(canUseDebugH(debugH));
+  auto *header =
+      reinterpret_cast<const object::debug_h_header *>(debugH.data());
   debugH = debugH.drop_front(sizeof(object::debug_h_header));
-  uint32_t count = debugH.size() / sizeof(GloballyHashedType);
+  uint32_t count = getNumDebugHHashes(*header, debugH.size());
   return {reinterpret_cast<const GloballyHashedType *>(debugH.data()), count};
+}
+
+// Returns the item bits of a version 1 .debug$H section.
+static std::optional<ArrayRef<uint8_t>>
+getItemBitsFromDebugH(ArrayRef<uint8_t> debugH) {
+  assert(canUseDebugH(debugH));
+  auto *header =
+      reinterpret_cast<const object::debug_h_header *>(debugH.data());
+  if (header->Version == 0)
+    return std::nullopt;
+  debugH = debugH.drop_front(sizeof(object::debug_h_header));
+  uint32_t count = getNumDebugHHashes(*header, debugH.size());
+  return debugH.drop_front(count * sizeof(GloballyHashedType));
 }
 
 // Merge .debug$T for a generic object file.
@@ -598,9 +628,11 @@ void PrecompSource::registerMapping() {
 //===----------------------------------------------------------------------===//
 
 void TpiSource::loadGHashes() {
+  std::optional<ArrayRef<uint8_t>> itemBits;
   if (std::optional<ArrayRef<uint8_t>> debugH = getDebugH(file)) {
     ghashes = getHashesFromDebugH(*debugH);
     ownedGHashes = false;
+    itemBits = getItemBitsFromDebugH(*debugH);
   } else {
     CVTypeArray types;
     BinaryStreamReader reader(file->debugTypes, llvm::endianness::little);
@@ -608,7 +640,16 @@ void TpiSource::loadGHashes() {
     assignGHashesFromVector(GloballyHashedType::hashTypes(types));
   }
 
-  fillIsItemIndexFromDebugT();
+  if (!itemBits) {
+    fillIsItemIndexFromDebugT();
+    return;
+  }
+  // The type records are not needed until they are merged.
+  loadReadTypes = false;
+  isItemIndex.resize(ghashes.size());
+  for (size_t i = 0, e = ghashes.size(); i != e; ++i)
+    if ((*itemBits)[i / 8] & (1 << (i % 8)))
+      isItemIndex.set(i);
 }
 
 // Copies ghashes from a vector into an array. These are long lived, so it's
@@ -635,10 +676,8 @@ static void forEachTypeChecked(ArrayRef<uint8_t> types,
       }));
 }
 
-// Walk over file->debugTypes and fill in the isItemIndex bit vector.
-// TODO: Store this information in .debug$H so that we don't have to recompute
-// it. This is the main bottleneck slowing down parallel ghashing with one
-// thread over single-threaded ghashing.
+// Walk over file->debugTypes and fill in the isItemIndex bit vector. Version 1
+// of .debug$H has these bits, which saves reading the type records twice.
 void TpiSource::fillIsItemIndexFromDebugT() {
   uint32_t index = 0;
   isItemIndex.resize(ghashes.size());
@@ -1219,7 +1258,8 @@ void TypeMerger::mergeTypesWithGHash(
           source->loadGHashes();
           // The type records are only read again by remapTpiWithGHashes(),
           // one object at a time.
-          dontNeedTypeInputs(ctx, source, /*andGHashes=*/false);
+          if (source->loadReadTypes)
+            dontNeedTypeInputs(ctx, source, /*andGHashes=*/false);
         });
   }
   checkpointMemory(ctx, "Type hashes ready");
