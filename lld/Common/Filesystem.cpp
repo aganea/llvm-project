@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "lld/Common/Filesystem.h"
+#include "lld/Common/CommonLinkerContext.h"
 #include "lld/Common/ErrorHandler.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/Support/FileOutputBuffer.h"
@@ -21,6 +22,8 @@
 #if LLVM_ON_UNIX
 #include <unistd.h>
 #endif
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 
 using namespace llvm;
@@ -68,15 +71,50 @@ void lld::unlinkAsync(StringRef path) {
   // we are using here. If this code stops working this is worth
   // bearing in mind.
   SmallString<128> tmpName;
+  bool renamed = false;
   if (!sys::fs::createUniqueFile(path + "%%%%%%%%.tmp", tmpName)) {
-    if (!sys::fs::rename(path, tmpName))
+    if (!sys::fs::rename(path, tmpName)) {
       path = tmpName;
-    else
+      renamed = true;
+    } else {
       sys::fs::remove(tmpName);
+    }
+  }
+
+  // Deleting a file frees its pages in the file cache, which takes about
+  // 0.15 s per GB. That is done when its last handle is closed, so open it,
+  // remove it, and close it in the background. If the process exits first,
+  // the file is still deleted when the handle is closed at exit. Nothing else
+  // uses the unique name. When not exiting early (e.g. library callers), do
+  // not detach a thread whose open handle could outlive the link.
+  bool canDetach = !hasContext() || errorHandler().exitEarly;
+  if (renamed && canDetach && parallel::strategy.ThreadsRequested != 1) {
+    Expected<sys::fs::file_t> f = sys::fs::openNativeFileForRead(path);
+    if (f) {
+      sys::fs::remove(path);
+      std::mutex m;
+      std::condition_variable cv;
+      bool started = false;
+      std::thread([&, f = *f]() mutable {
+        {
+          std::lock_guard<std::mutex> l(m);
+          started = true;
+          cv.notify_all();
+        }
+        sys::fs::closeFile(f);
+      }).detach();
+      // Ensure the detached thread has finished CRT/TLS startup before the
+      // main thread can exit the process.
+      std::unique_lock<std::mutex> l(m);
+      cv.wait(l, [&] { return started; });
+      return;
+    }
+    consumeError(f.takeError());
   }
   sys::fs::remove(path);
 #else
-  if (parallel::strategy.ThreadsRequested == 1)
+  if (parallel::strategy.ThreadsRequested == 1 ||
+      (hasContext() && !errorHandler().exitEarly))
     return;
 
   // We cannot just remove path from a different thread because we are now going
