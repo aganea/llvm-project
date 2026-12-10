@@ -307,7 +307,10 @@ private:
 class LazyArchive : public Symbol {
 public:
   LazyArchive(ArchiveFile *f, const Archive::Symbol s)
-      : Symbol(LazyArchiveKind, s.getName()), file(f), sym(s) {}
+      : LazyArchive(f, s, s.getName()) {}
+  // `name` is s.getName(), if already known.
+  LazyArchive(ArchiveFile *f, const Archive::Symbol s, StringRef name)
+      : Symbol(LazyArchiveKind, name), file(f), sym(s) {}
 
   static bool classof(const Symbol *s) { return s->kind() == LazyArchiveKind; }
 

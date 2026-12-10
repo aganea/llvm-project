@@ -12,6 +12,7 @@
 #include "Config.h"
 #include "lld/Common/LLVM.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/CachedHashString.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringSet.h"
@@ -119,7 +120,8 @@ public:
 class ArchiveFile : public InputFile {
 public:
   explicit ArchiveFile(COFFLinkerContext &ctx, MemoryBufferRef mb,
-                       std::unique_ptr<Archive> &f);
+                       std::unique_ptr<Archive> &f,
+                       std::vector<llvm::CachedHashStringRef> symbolNames = {});
   static bool classof(const InputFile *f) { return f->kind() == ArchiveKind; }
   void parse() override;
 
@@ -131,6 +133,11 @@ public:
 private:
   std::unique_ptr<Archive> file;
   llvm::DenseSet<uint64_t> seen;
+
+  // The names of the archive's symbols with their hashes, in symbol table
+  // order, if they were computed when the file was read; empty otherwise.
+  // Freed by parse().
+  std::vector<llvm::CachedHashStringRef> symbolNames;
 };
 
 // .obj or .o file. This may be a member of an archive file.
@@ -237,6 +244,11 @@ public:
   // The .debug$P or .debug$T section data if present. Empty otherwise.
   ArrayRef<uint8_t> debugTypes;
 
+  // The names of the external and weak external symbols with their hashes, in
+  // symbol table order, if they were computed when the file was read; empty
+  // otherwise. Freed by initializeSymbols().
+  std::vector<llvm::CachedHashStringRef> externalNames;
+
   std::optional<std::pair<StringRef, uint32_t>>
   getVariableLocation(StringRef var);
 
@@ -290,13 +302,15 @@ private:
                         bool &prevailing, DefinedRegular *leader,
                         const llvm::object::coff_aux_section_definition *def);
 
+  // `name` is the name of `sym` if it is external, and is ignored otherwise.
   std::optional<Symbol *>
-  createDefined(COFFSymbolRef sym,
+  createDefined(COFFSymbolRef sym, llvm::CachedHashStringRef name,
                 std::vector<const llvm::object::coff_aux_section_definition *>
                     &comdatDefs,
                 bool &prevailingComdat);
-  Symbol *createRegular(COFFSymbolRef sym);
-  Symbol *createUndefined(COFFSymbolRef sym, bool overrideLazy);
+  Symbol *createRegular(COFFSymbolRef sym, llvm::CachedHashStringRef name);
+  Symbol *createUndefined(COFFSymbolRef sym, llvm::CachedHashStringRef name,
+                          bool overrideLazy);
 
   std::unique_ptr<COFFObjectFile> coffObj;
 

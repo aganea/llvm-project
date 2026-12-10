@@ -120,21 +120,51 @@ public:
   Symbol *addSynthetic(StringRef n, Chunk *c);
   Symbol *addAbsolute(StringRef n, uint64_t va);
 
-  Symbol *addUndefined(StringRef name, InputFile *f, bool overrideLazy);
-  void addLazyArchive(ArchiveFile *f, const Archive::Symbol &sym);
+  Symbol *addUndefined(StringRef name, InputFile *f, bool overrideLazy) {
+    return addUndefined(llvm::CachedHashStringRef(name), f, overrideLazy);
+  }
+  void addLazyArchive(ArchiveFile *f, const Archive::Symbol &sym) {
+    addLazyArchive(f, sym, llvm::CachedHashStringRef(sym.getName()));
+  }
   void addLazyObject(InputFile *f, StringRef n);
   void addLazyDLLSymbol(DLLFile *f, DLLFile::Symbol *sym, StringRef n);
-  Symbol *addAbsolute(StringRef n, COFFSymbolRef s);
+  Symbol *addAbsolute(StringRef n, COFFSymbolRef s) {
+    return addAbsolute(llvm::CachedHashStringRef(n), s);
+  }
   Symbol *addRegular(InputFile *f, StringRef n,
                      const llvm::object::coff_symbol_generic *s = nullptr,
                      SectionChunk *c = nullptr, uint32_t sectionOffset = 0,
-                     bool isWeak = false);
+                     bool isWeak = false) {
+    return addRegular(f, llvm::CachedHashStringRef(n), s, c, sectionOffset,
+                      isWeak);
+  }
   std::pair<DefinedRegular *, bool>
   addComdat(InputFile *f, StringRef n,
-            const llvm::object::coff_symbol_generic *s = nullptr);
+            const llvm::object::coff_symbol_generic *s = nullptr) {
+    return addComdat(f, llvm::CachedHashStringRef(n), s);
+  }
   Symbol *addCommon(InputFile *f, StringRef n, uint64_t size,
                     const llvm::object::coff_symbol_generic *s = nullptr,
-                    CommonChunk *c = nullptr);
+                    CommonChunk *c = nullptr) {
+    return addCommon(f, llvm::CachedHashStringRef(n), size, s, c);
+  }
+
+  // The same, for a name whose hash is already known (see
+  // ObjFile::externalNames).
+  Symbol *addUndefined(llvm::CachedHashStringRef name, InputFile *f,
+                       bool overrideLazy);
+  void addLazyArchive(ArchiveFile *f, const Archive::Symbol &sym,
+                      llvm::CachedHashStringRef name);
+  Symbol *addAbsolute(llvm::CachedHashStringRef n, COFFSymbolRef s);
+  Symbol *addRegular(InputFile *f, llvm::CachedHashStringRef n,
+                     const llvm::object::coff_symbol_generic *s,
+                     SectionChunk *c, uint32_t sectionOffset, bool isWeak);
+  std::pair<DefinedRegular *, bool>
+  addComdat(InputFile *f, llvm::CachedHashStringRef n,
+            const llvm::object::coff_symbol_generic *s);
+  Symbol *addCommon(InputFile *f, llvm::CachedHashStringRef n, uint64_t size,
+                    const llvm::object::coff_symbol_generic *s,
+                    CommonChunk *c);
   DefinedImportData *addImportData(StringRef n, ImportFile *f,
                                    Chunk *&location);
   Defined *addImportThunk(StringRef name, DefinedImportData *s,
@@ -213,9 +243,16 @@ private:
   /// with the "__imp_" prefix, if it exists.
   Defined *impSymbol(StringRef name);
   /// Inserts symbol if not already present.
-  std::pair<Symbol *, bool> insert(StringRef name);
+  std::pair<Symbol *, bool> insert(StringRef name) {
+    return insert(llvm::CachedHashStringRef(name));
+  }
+  std::pair<Symbol *, bool> insert(llvm::CachedHashStringRef name);
   /// Same as insert(Name), but also sets isUsedInRegularObj.
-  std::pair<Symbol *, bool> insert(StringRef name, InputFile *f);
+  std::pair<Symbol *, bool> insert(StringRef name, InputFile *f) {
+    return insert(llvm::CachedHashStringRef(name), f);
+  }
+  std::pair<Symbol *, bool> insert(llvm::CachedHashStringRef name,
+                                   InputFile *f);
 
   bool findUnderscoreMangle(StringRef sym);
   std::vector<Symbol *> getSymsWithPrefix(StringRef prefix);
