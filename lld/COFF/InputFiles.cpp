@@ -150,8 +150,10 @@ static bool fixupDllMain(COFFLinkerContext &ctx, llvm::object::Archive *file,
 }
 
 ArchiveFile::ArchiveFile(COFFLinkerContext &ctx, MemoryBufferRef m,
-                         std::unique_ptr<Archive> &f)
-    : InputFile(ctx.symtab, ArchiveKind, m) {
+                         std::unique_ptr<Archive> &f,
+                         std::vector<CachedHashStringRef> symbolNames)
+    : InputFile(ctx.symtab, ArchiveKind, m),
+      symbolNames(std::move(symbolNames)) {
   file.swap(f);
 }
 
@@ -222,16 +224,23 @@ void ArchiveFile::parse() {
   }
 
   // Read the symbol table to construct Lazy objects.
+  size_t i = 0;
   for (const Archive::Symbol &sym : file->symbols()) {
+    CachedHashStringRef name = symbolNames.empty()
+                                   ? CachedHashStringRef(sym.getName())
+                                   : symbolNames[i++];
     // If an import library provides the DllMain symbol, skip importing it, as
     // we should be using our own DllMain, not another DLL's DllMain.
-    if (!mangledDllMain.empty() && (sym.getName() == mangledDllMain ||
-                                    sym.getName() == impMangledDllMain)) {
+    if (!mangledDllMain.empty() && (name.val() == mangledDllMain ||
+                                    name.val() == impMangledDllMain)) {
       if (skipDllMain || fixupDllMain(ctx, file.get(), sym, skipDllMain))
         continue;
     }
-    archiveSymtab->addLazyArchive(this, sym);
+    archiveSymtab->addLazyArchive(this, sym, name);
   }
+  assert((symbolNames.empty() || i == symbolNames.size()) &&
+         "the archive's symbol names don't match its symbol table");
+  decltype(symbolNames)().swap(symbolNames);
 }
 
 // Returns a buffer pointing to a member file containing a given symbol.
@@ -562,19 +571,18 @@ void ObjFile::maybeAssociateSEHForMingw(
   }
 }
 
-Symbol *ObjFile::createRegular(COFFSymbolRef sym) {
+Symbol *ObjFile::createRegular(COFFSymbolRef sym, CachedHashStringRef name) {
   SectionChunk *sc = sparseChunks[sym.getSectionNumber()];
   if (sym.isExternal()) {
-    StringRef name = check(coffObj->getSymbolName(sym));
     if (sc)
       return symtab.addRegular(this, name, sym.getGeneric(), sc,
-                               sym.getValue());
+                               sym.getValue(), /*isWeak=*/false);
     // For MinGW symbols named .weak.* that point to a discarded section,
     // don't create an Undefined symbol. If nothing ever refers to the symbol,
     // everything should be fine. If something actually refers to the symbol
     // (e.g. the undefined weak alias), linking will fail due to undefined
     // references at the end.
-    if (symtab.ctx.config.mingw && name.starts_with(".weak."))
+    if (symtab.ctx.config.mingw && name.val().starts_with(".weak."))
       return nullptr;
     return symtab.addUndefined(name, this, false);
   }
@@ -605,11 +613,24 @@ void ObjFile::initializeSymbols() {
       coffObj->getNumberOfSections() + 1);
   COFFLinkerContext &ctx = symtab.ctx;
 
+  // The names of the external and weak external symbols, in order (see
+  // externalNames).
+  size_t nextName = 0;
+  auto getExternalName = [&](COFFSymbolRef sym) {
+    if (externalNames.empty())
+      return CachedHashStringRef(check(coffObj->getSymbolName(sym)));
+    assert(nextName < externalNames.size());
+    return externalNames[nextName++];
+  };
+
   for (uint32_t i = 0; i < numSymbols; ++i) {
     COFFSymbolRef coffSym = check(coffObj->getSymbol(i));
+    CachedHashStringRef name("", 0);
+    if (coffSym.isExternal() || coffSym.isWeakExternal())
+      name = getExternalName(coffSym);
     bool prevailingComdat;
     if (coffSym.isUndefined()) {
-      symbols[i] = createUndefined(coffSym, false);
+      symbols[i] = createUndefined(coffSym, name, false);
     } else if (coffSym.isWeakExternal()) {
       auto aux = coffSym.getAux<coff_aux_weak_external>();
       bool overrideLazy = true;
@@ -628,18 +649,17 @@ void ObjFile::initializeSymbols() {
           // to be part of the implementation and override potential lazy
           // archive symbols.
           StringRef targetName = check(coffObj->getSymbolName(targetSym));
-          StringRef name = check(coffObj->getSymbolName(coffSym));
           std::optional<std::string> mangledName =
-              getArm64ECMangledFunctionName(name);
+              getArm64ECMangledFunctionName(name.val());
           overrideLazy = mangledName == targetName;
         } else {
           overrideLazy = false;
         }
       }
-      symbols[i] = createUndefined(coffSym, overrideLazy);
+      symbols[i] = createUndefined(coffSym, name, overrideLazy);
       weakAliases.emplace_back(symbols[i], aux);
-    } else if (std::optional<Symbol *> optSym =
-                   createDefined(coffSym, comdatDefs, prevailingComdat)) {
+    } else if (std::optional<Symbol *> optSym = createDefined(
+                   coffSym, name, comdatDefs, prevailingComdat)) {
       symbols[i] = *optSym;
       if (ctx.config.mingw && prevailingComdat)
         recordPrevailingSymbolForMingw(coffSym, prevailingSectionMap);
@@ -656,6 +676,9 @@ void ObjFile::initializeSymbols() {
     }
     i += coffSym.getNumberOfAuxSymbols();
   }
+  assert((externalNames.empty() || nextName == externalNames.size()) &&
+         "the object's external names don't match its symbol table");
+  decltype(externalNames)().swap(externalNames);
 
   for (uint32_t i : pendingIndexes) {
     COFFSymbolRef sym = check(coffObj->getSymbol(i));
@@ -671,7 +694,11 @@ void ObjFile::initializeSymbols() {
                << " without leader and unassociated, discarding";
       continue;
     }
-    symbols[i] = createRegular(sym);
+    // Pending symbols are rarely external: compute their names here.
+    CachedHashStringRef name("", 0);
+    if (sym.isExternal())
+      name = CachedHashStringRef(check(coffObj->getSymbolName(sym)));
+    symbols[i] = createRegular(sym, name);
   }
 
   for (auto &kv : weakAliases) {
@@ -686,8 +713,8 @@ void ObjFile::initializeSymbols() {
   decltype(sparseChunks)().swap(sparseChunks);
 }
 
-Symbol *ObjFile::createUndefined(COFFSymbolRef sym, bool overrideLazy) {
-  StringRef name = check(coffObj->getSymbolName(sym));
+Symbol *ObjFile::createUndefined(COFFSymbolRef sym, CachedHashStringRef name,
+                                 bool overrideLazy) {
   Symbol *s = symtab.addUndefined(name, this, overrideLazy);
 
   // Add an anti-dependency alias for undefined AMD64 symbols on the ARM64EC
@@ -696,7 +723,7 @@ Symbol *ObjFile::createUndefined(COFFSymbolRef sym, bool overrideLazy) {
     auto u = dyn_cast<Undefined>(s);
     if (u && !u->weakAlias) {
       if (std::optional<std::string> mangledName =
-              getArm64ECMangledFunctionName(name)) {
+              getArm64ECMangledFunctionName(name.val())) {
         Symbol *m = symtab.addUndefined(saver().save(*mangledName), this,
                                         /*overrideLazy=*/false);
         u->setWeakAlias(m, /*antiDep=*/true);
@@ -841,32 +868,35 @@ void ObjFile::handleComdatSelection(
 }
 
 std::optional<Symbol *> ObjFile::createDefined(
-    COFFSymbolRef sym,
+    COFFSymbolRef sym, CachedHashStringRef name,
     std::vector<const coff_aux_section_definition *> &comdatDefs,
     bool &prevailing) {
   prevailing = false;
-  auto getName = [&]() { return check(coffObj->getSymbolName(sym)); };
+  auto getName = [&]() -> StringRef {
+    if (sym.isExternal())
+      return name.val();
+    return check(coffObj->getSymbolName(sym));
+  };
 
   if (sym.isCommon()) {
     auto *c = make<CommonChunk>(sym);
     chunks.push_back(c);
-    return symtab.addCommon(this, getName(), sym.getValue(), sym.getGeneric(),
-                            c);
+    return symtab.addCommon(this, name, sym.getValue(), sym.getGeneric(), c);
   }
 
   COFFLinkerContext &ctx = symtab.ctx;
   if (sym.isAbsolute()) {
-    StringRef name = getName();
+    StringRef absName = getName();
 
-    if (name == "@feat.00")
+    if (absName == "@feat.00")
       feat00Flags = sym.getValue();
     // Skip special symbols.
-    if (ignoredSymbolName(name))
+    if (ignoredSymbolName(absName))
       return nullptr;
 
     if (sym.isExternal())
       return symtab.addAbsolute(name, sym);
-    return make<DefinedAbsolute>(ctx, name, sym);
+    return make<DefinedAbsolute>(ctx, absName, sym);
   }
 
   int32_t sectionNumber = sym.getSectionNumber();
@@ -877,11 +907,11 @@ std::optional<Symbol *> ObjFile::createDefined(
     // As there is no coff_section in the object file for these, make a
     // new virtual one, with everything zeroed out (i.e. an empty section),
     // with only the name and characteristics set.
-    StringRef name = getName();
+    StringRef secName = getName();
     auto *hdr = make<coff_section>();
     memset(hdr, 0, sizeof(*hdr));
-    strncpy(hdr->Name, name.data(),
-            std::min(name.size(), (size_t)COFF::NameSize));
+    strncpy(hdr->Name, secName.data(),
+            std::min(secName.size(), (size_t)COFF::NameSize));
     // The Value field in a section symbol may contain the characteristics,
     // or it may be zero, where we make something up (that matches what is
     // used in .idata sections in the regular object files in import libraries).
@@ -928,7 +958,7 @@ std::optional<Symbol *> ObjFile::createDefined(
 
     if (sym.isExternal()) {
       std::tie(leader, prevailing) =
-          symtab.addComdat(this, getName(), sym.getGeneric());
+          symtab.addComdat(this, name, sym.getGeneric());
     } else {
       leader = make<DefinedRegular>(this, /*Name*/ "", /*IsCOMDAT*/ false,
                                     /*IsExternal*/ false, sym.getGeneric());
@@ -972,7 +1002,7 @@ std::optional<Symbol *> ObjFile::createDefined(
     return std::nullopt;
   }
 
-  return createRegular(sym);
+  return createRegular(sym, name);
 }
 
 MachineTypes ObjFile::getMachineType() const {

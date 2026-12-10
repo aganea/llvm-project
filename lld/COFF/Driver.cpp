@@ -153,21 +153,74 @@ static bool isCrtend(StringRef s) {
 // FIXME: We could open the file in createFutureForFile and avoid needing to
 // return an error here, but for the moment that would cost us a file descriptor
 // (a limited resource on Windows) for the duration that the future is pending.
-using MBErrPair = std::pair<std::unique_ptr<MemoryBuffer>, std::error_code>;
+struct MBErrPair {
+  std::unique_ptr<MemoryBuffer> mb;
+  std::error_code ec;
+  // See getSymbolNames().
+  std::vector<CachedHashStringRef> symbolNames;
+};
+
+// The names of the symbols that parsing an object or an archive adds to the
+// symbol table, with their hashes: for an object, its external and weak
+// external symbols in symbol table order (see ObjFile::initializeSymbols()),
+// for an archive, its symbol table. Computing them is most of the parse's own
+// work (strlen of each name and its hash), so it is done on the thread that
+// reads the file, ahead of the parse. Empty if not applicable or on error (the
+// parser then computes the names and reports the error).
+static std::vector<CachedHashStringRef> getSymbolNames(COFFObjectFile &obj) {
+  std::vector<CachedHashStringRef> names;
+  uint32_t numSymbols = obj.getNumberOfSymbols();
+  for (uint32_t i = 0; i < numSymbols; ++i) {
+    Expected<COFFSymbolRef> sym = obj.getSymbol(i);
+    if (!sym) {
+      consumeError(sym.takeError());
+      return {};
+    }
+    if (sym->isExternal() || sym->isWeakExternal()) {
+      Expected<StringRef> name = obj.getSymbolName(*sym);
+      if (!name) {
+        consumeError(name.takeError());
+        return {};
+      }
+      names.emplace_back(*name);
+    }
+    i += sym->getNumberOfAuxSymbols();
+  }
+  return names;
+}
+
+static std::vector<CachedHashStringRef> getSymbolNames(MemoryBufferRef mb) {
+  Expected<std::unique_ptr<Archive>> archive = Archive::create(mb);
+  if (!archive) {
+    consumeError(archive.takeError());
+    return {};
+  }
+  std::vector<CachedHashStringRef> names;
+  names.reserve((*archive)->getNumberOfSymbols());
+  for (const Archive::Symbol &sym : (*archive)->symbols())
+    names.emplace_back(sym.getName());
+  return names;
+}
 
 // Objects are parsed one after the other, and parsing starts with the section
 // headers and the symbol and string tables. Read one byte of each of their
 // pages ahead of the parse, so that the page faults that map them into the
 // process are taken on this thread rather than serially by the parser. This
-// helps even when the file is in the OS cache, unlike /prefetch-inputs.
-static void touchObjectTables(MemoryBufferRef mb) {
-  if (identify_magic(mb.getBuffer()) != file_magic::coff_object)
-    return;
+// helps even when the file is in the OS cache, unlike /prefetch-inputs. Also
+// return the names that the parse will add to the symbol table, if
+// `wantNames`.
+static std::vector<CachedHashStringRef> prepareInput(MemoryBufferRef mb,
+                                                     bool wantNames) {
+  file_magic magic = identify_magic(mb.getBuffer());
+  if (magic == file_magic::archive)
+    return getSymbolNames(mb);
+  if (magic != file_magic::coff_object)
+    return {};
   Expected<std::unique_ptr<COFFObjectFile>> obj = COFFObjectFile::create(mb);
   if (!obj) {
     // The parser reports the error.
     consumeError(obj.takeError());
-    return;
+    return {};
   }
   auto touch = [](const void *data, size_t size) {
     const volatile char *p = static_cast<const char *>(data);
@@ -184,25 +237,31 @@ static void touchObjectTables(MemoryBufferRef mb) {
         (*obj)->getNumberOfSymbols() * (*obj)->getSymbolTableEntrySize());
   StringRef strtab = (*obj)->getStringTable();
   touch(strtab.data(), strtab.size());
+  if (!wantNames)
+    return {};
+  return getSymbolNames(**obj);
 }
 
 // Create a std::future that opens and maps a file. On Windows, file I/O is
 // relatively slow, so it is done ahead, on `pool`; otherwise (`pool` is null)
-// when the future is waited for.
+// when the future is waited for. `lazy` is true for the objects of a
+// -start-lib group, which may never be parsed.
 static std::future<MBErrPair> createFutureForFile(std::string path,
                                                   bool prefetchInputs,
+                                                  bool lazy,
                                                   ThreadPoolInterface *pool) {
   auto read = [=]() {
     auto mbOrErr = MemoryBuffer::getFile(path, /*IsText=*/false,
                                          /*RequiresNullTerminator=*/false);
     if (!mbOrErr)
-      return MBErrPair{nullptr, mbOrErr.getError()};
+      return MBErrPair{nullptr, mbOrErr.getError(), {}};
     // Prefetch memory pages in the background as we will need them soon enough.
     if (prefetchInputs)
       (*mbOrErr)->willNeedIfMmap();
+    std::vector<CachedHashStringRef> names;
     if (pool)
-      touchObjectTables((*mbOrErr)->getMemBufferRef());
-    return MBErrPair{std::move(*mbOrErr), std::error_code()};
+      names = prepareInput((*mbOrErr)->getMemBufferRef(), !lazy);
+    return MBErrPair{std::move(*mbOrErr), std::error_code(), std::move(names)};
   };
   if (!pool)
     return std::async(std::launch::deferred, read);
@@ -373,10 +432,10 @@ void LinkerDriver::dontNeedInput(ArrayRef<uint8_t> data) const {
     mb->dontNeedIfMmap(offset, data.size());
 }
 
-InputFile *LinkerDriver::addObjectFile(COFFLinkerContext &ctx,
-                                       MemoryBufferRef mb,
-                                       StringRef archiveName,
-                                       uint64_t offsetInArchive, bool lazy) {
+InputFile *LinkerDriver::addObjectFile(
+    COFFLinkerContext &ctx, MemoryBufferRef mb, StringRef archiveName,
+    uint64_t offsetInArchive, bool lazy,
+    std::vector<CachedHashStringRef> symbolNames) {
   std::unique_ptr<COFFObjectFile> coffObj = ObjFile::createCOFFObject(ctx, mb);
   InputFile *obj = nullptr;
 
@@ -402,15 +461,19 @@ InputFile *LinkerDriver::addObjectFile(COFFLinkerContext &ctx,
     }
   }
 
-  if (!obj)
-    obj = ObjFile::create(ctx, coffObj.release(), lazy);
+  if (!obj) {
+    ObjFile *f = ObjFile::create(ctx, coffObj.release(), lazy);
+    f->externalNames = std::move(symbolNames);
+    obj = f;
+  }
   obj->parentName = archiveName;
   addFile(obj);
   return obj;
 }
 
 void LinkerDriver::addBuffer(std::unique_ptr<MemoryBuffer> mb,
-                             bool wholeArchive, bool lazy) {
+                             bool wholeArchive, bool lazy,
+                             std::vector<CachedHashStringRef> symbolNames) {
   StringRef filename = mb->getBufferIdentifier();
 
   MemoryBufferRef mbref = takeBuffer(std::move(mb));
@@ -445,14 +508,14 @@ void LinkerDriver::addBuffer(std::unique_ptr<MemoryBuffer> mb,
 
       return;
     }
-    addFile(make<ArchiveFile>(ctx, mbref, file));
+    addFile(make<ArchiveFile>(ctx, mbref, file, std::move(symbolNames)));
     break;
   }
   case file_magic::bitcode:
     addFile(BitcodeFile::create(ctx, mbref, "", 0, lazy));
     break;
   case file_magic::coff_object: {
-    addObjectFile(ctx, mbref, "", 0, lazy);
+    addObjectFile(ctx, mbref, "", 0, lazy, std::move(symbolNames));
     break;
   }
   case file_magic::coff_import_library:
@@ -518,12 +581,12 @@ void LinkerDriver::handleReproFile(StringRef path, InputOpt inputOpt) {
 
 void LinkerDriver::enqueuePath(StringRef path, bool lazy, InputOpt inputOpt) {
   auto future = std::make_shared<std::future<MBErrPair>>(
-      createFutureForFile(std::string(path), ctx.config.prefetchInputs,
+      createFutureForFile(std::string(path), ctx.config.prefetchInputs, lazy,
                           getInputReaders()));
   std::string pathStr = std::string(path);
   enqueueTask([=]() {
     llvm::TimeTraceScope timeScope("File: ", pathStr);
-    auto [mb, ec] = future->get();
+    auto [mb, ec, symbolNames] = future->get();
     if (ec) {
       // Retry reading pathStr directly before consulting findFileIfNew: if the
       // file already existed when findFileIfNew/findLibIfNew ran prior to
@@ -576,14 +639,15 @@ void LinkerDriver::enqueuePath(StringRef path, bool lazy, InputOpt inputOpt) {
     } else {
       handleReproFile(pathStr, inputOpt);
       ctx.driver.addBuffer(std::move(mb), inputOpt == InputOpt::WholeArchive,
-                           lazy);
+                           lazy, std::move(symbolNames));
     }
   });
 }
 
-void LinkerDriver::addArchiveBuffer(MemoryBufferRef mb, StringRef symName,
-                                    StringRef parentName,
-                                    uint64_t offsetInArchive, bool lazy) {
+void LinkerDriver::addArchiveBuffer(
+    MemoryBufferRef mb, StringRef symName, StringRef parentName,
+    uint64_t offsetInArchive, bool lazy,
+    std::vector<CachedHashStringRef> symbolNames) {
   file_magic magic = identify_magic(mb.getBuffer());
   if (magic == file_magic::coff_import_library) {
     InputFile *imp = make<ImportFile>(ctx, mb);
@@ -594,7 +658,8 @@ void LinkerDriver::addArchiveBuffer(MemoryBufferRef mb, StringRef symName,
 
   InputFile *obj;
   if (magic == file_magic::coff_object) {
-    obj = addObjectFile(ctx, mb, parentName, offsetInArchive, lazy);
+    obj = addObjectFile(ctx, mb, parentName, offsetInArchive, lazy,
+                        std::move(symbolNames));
   } else if (magic == file_magic::bitcode) {
     obj = BitcodeFile::create(ctx, mb, parentName, offsetInArchive, lazy);
     obj->parentName = parentName;
@@ -611,13 +676,15 @@ void LinkerDriver::addArchiveBuffer(MemoryBufferRef mb, StringRef symName,
   Log(ctx) << "Loaded " << obj << " for " << symName;
 }
 
-void LinkerDriver::addThinArchiveBuffer(MemoryBufferRef mb, StringRef symName,
-                                        bool lazy) {
+void LinkerDriver::addThinArchiveBuffer(
+    MemoryBufferRef mb, StringRef symName, bool lazy,
+    std::vector<CachedHashStringRef> symbolNames) {
   // Pass an empty string as the archive name and an offset of 0 so that
   // the original filename is used as the buffer identifier. This is
   // useful for DTLTO, where having the member identifier be the actual
   // path on disk enables distribution of bitcode files during ThinLTO.
-  addArchiveBuffer(mb, symName, /*parentName=*/"", /*OffsetInArchive=*/0, lazy);
+  addArchiveBuffer(mb, symName, /*parentName=*/"", /*OffsetInArchive=*/0, lazy,
+                   std::move(symbolNames));
 }
 
 void LinkerDriver::enqueueArchiveMember(const Archive::Child &c,
@@ -653,15 +720,16 @@ void LinkerDriver::enqueueArchiveMember(const Archive::Child &c,
                 toCOFFString(ctx, sym));
   auto future = std::make_shared<std::future<MBErrPair>>(
       createFutureForFile(childName, ctx.config.prefetchInputs,
-                          getInputReaders()));
+                          /*lazy=*/false, getInputReaders()));
   enqueueTask([=]() {
     auto mbOrErr = future->get();
-    if (mbOrErr.second)
-      reportBufferError(errorCodeToError(mbOrErr.second));
+    if (mbOrErr.ec)
+      reportBufferError(errorCodeToError(mbOrErr.ec));
     llvm::TimeTraceScope timeScope("Archive: ",
-                                   mbOrErr.first->getBufferIdentifier());
-    ctx.driver.addThinArchiveBuffer(takeBuffer(std::move(mbOrErr.first)),
-                                    toCOFFString(ctx, sym), false);
+                                   mbOrErr.mb->getBufferIdentifier());
+    ctx.driver.addThinArchiveBuffer(takeBuffer(std::move(mbOrErr.mb)),
+                                    toCOFFString(ctx, sym), false,
+                                    std::move(mbOrErr.symbolNames));
   });
 }
 
@@ -3156,6 +3224,11 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   // Needs to happen after the last call to addFile().
   convertResources();
+
+  // The inputs are final: let the threads that read them go, and with them the
+  // memory that the allocator caches for them (such as the symbol names that
+  // they computed, which the parse freed).
+  inputReaders.reset();
 
   // Identify identical COMDAT sections to merge them.
   if (config->doICF != ICFLevel::None) {

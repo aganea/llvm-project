@@ -152,9 +152,11 @@ private:
 
   bool isDecorated(StringRef sym);
 
+  // symbolNames: see ObjFile::externalNames.
   InputFile *addObjectFile(COFFLinkerContext &ctx, MemoryBufferRef mb,
                            StringRef archiveName, uint64_t offsetInArchive,
-                           bool lazy);
+                           bool lazy,
+                           std::vector<llvm::CachedHashStringRef> symbolNames = {});
 
   std::string getMapFile(const llvm::opt::InputArgList &args,
                          llvm::opt::OptSpecifier os,
@@ -206,13 +208,18 @@ private:
 
   std::set<std::string> visitedLibs;
 
-  void addBuffer(std::unique_ptr<MemoryBuffer> mb, bool wholeArchive,
-                 bool lazy);
+  // symbolNames: the names of the symbols that the parse of an object or
+  // an archive adds to the symbol table, if they were computed ahead of it
+  // (see ObjFile::externalNames and ArchiveFile::symbolNames).
+  void addBuffer(std::unique_ptr<MemoryBuffer> mb, bool wholeArchive, bool lazy,
+                 std::vector<llvm::CachedHashStringRef> symbolNames = {});
   void addArchiveBuffer(MemoryBufferRef mbref, StringRef symName,
                         StringRef parentName, uint64_t offsetInArchive,
-                        bool lazy);
+                        bool lazy,
+                        std::vector<llvm::CachedHashStringRef> symbolNames = {});
   void addThinArchiveBuffer(MemoryBufferRef mbref, StringRef symName,
-                            bool lazy);
+                            bool lazy,
+                            std::vector<llvm::CachedHashStringRef> symbolNames = {});
 
   void enqueueTask(std::function<void()> task);
   bool run();
