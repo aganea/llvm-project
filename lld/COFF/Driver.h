@@ -21,6 +21,7 @@
 #include "llvm/Option/ArgList.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/TarWriter.h"
+#include "llvm/Support/ThreadPool.h"
 #include "llvm/WindowsDriver/MSVCPaths.h"
 #include <memory>
 #include <optional>
@@ -217,6 +218,11 @@ private:
   bool run();
 
   std::list<std::function<void()>> taskQueue;
+
+  // The threads that read the input files ahead of their parse, if any.
+  llvm::ThreadPoolInterface *getInputReaders();
+  std::unique_ptr<llvm::ThreadPoolInterface> inputReaders;
+
   std::vector<MemoryBufferRef> resources;
 
   llvm::DenseSet<StringRef> excludedSymbols;

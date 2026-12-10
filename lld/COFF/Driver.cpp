@@ -47,6 +47,7 @@
 #include "llvm/Support/Process.h"
 #include "llvm/Support/TarWriter.h"
 #include "llvm/Support/TargetSelect.h"
+#include "llvm/Support/ThreadPool.h"
 #include "llvm/Support/TimeProfiler.h"
 #include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/Support/raw_ostream.h"
@@ -185,19 +186,13 @@ static void touchObjectTables(MemoryBufferRef mb) {
   touch(strtab.data(), strtab.size());
 }
 
-// Create a std::future that opens and maps a file using the best strategy for
-// the host platform.
+// Create a std::future that opens and maps a file. On Windows, file I/O is
+// relatively slow, so it is done ahead, on `pool`; otherwise (`pool` is null)
+// when the future is waited for.
 static std::future<MBErrPair> createFutureForFile(std::string path,
-                                                  bool prefetchInputs) {
-#if _WIN64
-  // On Windows, file I/O is relatively slow so it is best to do this
-  // asynchronously.  But 32-bit has issues with potentially launching tons
-  // of threads
-  auto strategy = std::launch::async;
-#else
-  auto strategy = std::launch::deferred;
-#endif
-  return std::async(strategy, [=]() {
+                                                  bool prefetchInputs,
+                                                  ThreadPoolInterface *pool) {
+  auto read = [=]() {
     auto mbOrErr = MemoryBuffer::getFile(path, /*IsText=*/false,
                                          /*RequiresNullTerminator=*/false);
     if (!mbOrErr)
@@ -205,10 +200,34 @@ static std::future<MBErrPair> createFutureForFile(std::string path,
     // Prefetch memory pages in the background as we will need them soon enough.
     if (prefetchInputs)
       (*mbOrErr)->willNeedIfMmap();
-    if (strategy == std::launch::async)
+    if (pool)
       touchObjectTables((*mbOrErr)->getMemBufferRef());
     return MBErrPair{std::move(*mbOrErr), std::error_code()};
-  });
+  };
+  if (!pool)
+    return std::async(std::launch::deferred, read);
+  auto promise = std::make_shared<std::promise<MBErrPair>>();
+  std::future<MBErrPair> future = promise->get_future();
+  pool->async([=]() { promise->set_value(read()); });
+  return future;
+}
+
+ThreadPoolInterface *LinkerDriver::getInputReaders() {
+#if _WIN64
+  // A few threads keep ahead of the parse. std::async, used before, could start
+  // a thread per file when many were queued at once (the inputs of the command
+  // line), and the allocator caches memory per thread. 32-bit has issues with
+  // potentially launching tons of threads.
+  if (!inputReaders) {
+    unsigned threads = parallel::strategy.compute_thread_count();
+    if (threads > 1)
+      inputReaders = std::make_unique<DefaultThreadPool>(
+          hardware_concurrency(std::min(16u, threads)));
+  }
+  return inputReaders.get();
+#else
+  return nullptr;
+#endif
 }
 
 llvm::Triple::ArchType LinkerDriver::getArch() {
@@ -499,7 +518,8 @@ void LinkerDriver::handleReproFile(StringRef path, InputOpt inputOpt) {
 
 void LinkerDriver::enqueuePath(StringRef path, bool lazy, InputOpt inputOpt) {
   auto future = std::make_shared<std::future<MBErrPair>>(
-      createFutureForFile(std::string(path), ctx.config.prefetchInputs));
+      createFutureForFile(std::string(path), ctx.config.prefetchInputs,
+                          getInputReaders()));
   std::string pathStr = std::string(path);
   enqueueTask([=]() {
     llvm::TimeTraceScope timeScope("File: ", pathStr);
@@ -632,7 +652,8 @@ void LinkerDriver::enqueueArchiveMember(const Archive::Child &c,
             "could not get the filename for the member defining symbol " +
                 toCOFFString(ctx, sym));
   auto future = std::make_shared<std::future<MBErrPair>>(
-      createFutureForFile(childName, ctx.config.prefetchInputs));
+      createFutureForFile(childName, ctx.config.prefetchInputs,
+                          getInputReaders()));
   enqueueTask([=]() {
     auto mbOrErr = future->get();
     if (mbOrErr.second)
