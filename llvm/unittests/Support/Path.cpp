@@ -1432,6 +1432,63 @@ TEST_F(FileSystemTest, DirectoryNotExecutable) {
             errc::permission_denied);
 }
 
+TEST_F(FileSystemTest, AccessModes) {
+  SmallString<128> File(TestDirectory);
+  path::append(File, "access-file");
+  {
+    std::error_code EC;
+    raw_fd_ostream OS(File, EC);
+    ASSERT_NO_ERROR(EC);
+    OS << "x";
+  }
+  EXPECT_TRUE(fs::exists(File));
+  ASSERT_NO_ERROR(fs::access(File, fs::AccessMode::Exist));
+  ASSERT_NO_ERROR(fs::access(File, fs::AccessMode::Write));
+  EXPECT_TRUE(fs::exists(TestDirectory));
+  ASSERT_NO_ERROR(fs::access(TestDirectory, fs::AccessMode::Write));
+
+  // A missing file, and a file in a missing directory.
+  for (const char *Missing : {"missing", "missing-dir/file"}) {
+    SmallString<128> P(TestDirectory);
+    path::append(P, Missing);
+    EXPECT_FALSE(fs::exists(P));
+    for (fs::AccessMode Mode : {fs::AccessMode::Exist, fs::AccessMode::Write,
+                                fs::AccessMode::Execute})
+      EXPECT_EQ(fs::access(P, Mode), errc::no_such_file_or_directory);
+  }
+
+#ifdef _WIN32
+  // A read-only file exists but can't be written.
+  ASSERT_NO_ERROR(fs::setPermissions(File, fs::all_read));
+  ASSERT_NO_ERROR(fs::access(File, fs::AccessMode::Exist));
+  EXPECT_EQ(fs::access(File, fs::AccessMode::Write), errc::permission_denied);
+  ASSERT_NO_ERROR(fs::setPermissions(File, fs::all_all));
+#endif
+
+  // A file through a directory symlink, if symlinks can be created here.
+  SmallString<128> Dir(TestDirectory), Link(TestDirectory);
+  path::append(Dir, "access-dir");
+  path::append(Link, "access-link");
+  ASSERT_NO_ERROR(fs::create_directory(Dir));
+  if (!fs::create_symlink(Dir, Link)) {
+    EXPECT_TRUE(fs::exists(Link));
+    SmallString<128> Missing(Link), InDir(Dir), ThroughLink(Link);
+    path::append(Missing, "missing");
+    EXPECT_EQ(fs::access(Missing, fs::AccessMode::Exist),
+              errc::no_such_file_or_directory);
+    path::append(InDir, "file");
+    path::append(ThroughLink, "file");
+    ASSERT_NO_ERROR(fs::rename(File, InDir));
+    ASSERT_NO_ERROR(fs::access(ThroughLink, fs::AccessMode::Exist));
+    ASSERT_NO_ERROR(fs::access(ThroughLink, fs::AccessMode::Write));
+    ASSERT_NO_ERROR(fs::remove(InDir));
+    ASSERT_NO_ERROR(fs::remove(Link));
+  } else {
+    ASSERT_NO_ERROR(fs::remove(File));
+  }
+  ASSERT_NO_ERROR(fs::remove(Dir));
+}
+
 #ifdef LLVM_ON_UNIX
 TEST_F(FileSystemTest, BrokenSymlinkDirectoryIteration) {
   // Create a known hierarchy to recurse over.

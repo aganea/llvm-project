@@ -881,7 +881,25 @@ std::error_code access(const Twine &Path, AccessMode Mode) {
   if (std::error_code EC = widenPath(Path, PathUtf16))
     return EC;
 
-  DWORD Attributes = ::GetFileAttributesW(PathUtf16.begin());
+  // GetFileInformationByName returns the same attributes as
+  // GetFileAttributesW, several times faster. Where it isn't supported
+  // (older Windows, device names, some network shares), it fails with
+  // another error than "not found" and we fall back to GetFileAttributesW.
+  DWORD Attributes = INVALID_FILE_ATTRIBUTES;
+  if (pfnGetFileInformationByName) {
+    FileStatBasicInformation Info;
+    if (pfnGetFileInformationByName(PathUtf16.begin(),
+                                    FileStatBasicByNameInfoClass, &Info,
+                                    sizeof(Info))) {
+      Attributes = Info.FileAttributes;
+    } else {
+      DWORD Err = ::GetLastError();
+      if (Err == ERROR_FILE_NOT_FOUND || Err == ERROR_PATH_NOT_FOUND)
+        return errc::no_such_file_or_directory;
+    }
+  }
+  if (Attributes == INVALID_FILE_ATTRIBUTES)
+    Attributes = ::GetFileAttributesW(PathUtf16.begin());
 
   if (Attributes == INVALID_FILE_ATTRIBUTES) {
     // Avoid returning unexpected error codes when querying for existence.
