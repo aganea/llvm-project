@@ -56,12 +56,7 @@ static void forceLazy(Symbol *s) {
   }
   case Symbol::Kind::LazyObjectKind: {
     InputFile *file = cast<LazyObject>(s)->file;
-    // FIXME: Remove this once we resolve all defineds before all undefineds in
-    //        ObjFile::initializeSymbols().
-    if (!file->lazy)
-      return;
-    file->lazy = false;
-    file->symtab.ctx.driver.addFile(file);
+    file->symtab.ctx.driver.enqueueLazyObject(file);
     break;
   }
   case Symbol::Kind::LazyDLLSymbolKind: {
@@ -794,8 +789,7 @@ void SymbolTable::addLazyObject(InputFile *f, StringRef n) {
   if (!u || (u->weakAlias && !u->isECAlias(machine)) || s->pendingArchiveLoad)
     return;
   s->pendingArchiveLoad = true;
-  f->lazy = false;
-  ctx.driver.addFile(f);
+  ctx.driver.enqueueLazyObject(f);
 }
 
 void SymbolTable::addLazyDLLSymbol(DLLFile *f, DLLFile::Symbol *sym,

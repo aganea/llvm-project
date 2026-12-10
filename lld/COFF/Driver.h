@@ -90,6 +90,10 @@ public:
   void enqueueArchiveMember(const Archive::Child &c, const Archive::Symbol &sym,
                             StringRef parentName);
 
+  // Used by the symbol table to load an object of a -start-lib group, like an
+  // archive member. Does nothing if the object is already loaded or queued.
+  void enqueueLazyObject(InputFile *file);
+
   enum class InputOpt { None, DefaultLib, WholeArchive };
   void enqueuePDB(StringRef Path) { enqueuePath(Path, false); }
 

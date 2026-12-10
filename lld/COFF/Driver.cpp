@@ -733,6 +733,18 @@ void LinkerDriver::enqueueArchiveMember(const Archive::Child &c,
   });
 }
 
+void LinkerDriver::enqueueLazyObject(InputFile *file) {
+  // Clearing `lazy` now, rather than in the task, ensures that two references
+  // to the same object queue it only once.
+  if (!file->lazy)
+    return;
+  file->lazy = false;
+  enqueueTask([=]() {
+    llvm::TimeTraceScope timeScope("Lazy object: ", file->getName());
+    addFile(file);
+  });
+}
+
 bool LinkerDriver::isDecorated(StringRef sym) {
   return sym.starts_with("@") || sym.contains("@@") || sym.starts_with("?") ||
          (!ctx.config.mingw && sym.contains('@'));
@@ -2973,7 +2985,8 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
         if (args.hasArg(OPT_include_optional)) {
           // Handle /includeoptional
           for (auto *arg : args.filtered(OPT_include_optional))
-            if (isa_and_nonnull<LazyArchive>(symtab.find(arg->getValue())))
+            if (isa_and_nonnull<LazyArchive, LazyObject>(
+                    symtab.find(arg->getValue())))
               symtab.addGCRoot(arg->getValue());
         }
       });
