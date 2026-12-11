@@ -14,6 +14,7 @@
 #include "InputFiles.h"
 #include "MarkLive.h"
 #include "MinGW.h"
+#include "PDB.h"
 #include "SymbolTable.h"
 #include "Symbols.h"
 #include "Writer.h"
@@ -3323,9 +3324,11 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // Needs to happen after the last call to addFile().
   convertResources();
 
-  // The inputs are final: let the threads that read them go, and with them the
+  // The inputs are final: start merging their types, while ICF and the
+  // writer run, and let the threads that read them go, and with them the
   // memory that the allocator caches for them (such as the symbol names that
   // they computed, which the parse freed).
+  startPDB(ctx);
   inputReaders.reset();
 
   // Identify identical COMDAT sections to merge them.

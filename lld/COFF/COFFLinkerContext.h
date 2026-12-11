@@ -19,6 +19,7 @@
 #include "Writer.h"
 #include "lld/Common/CommonLinkerContext.h"
 #include "lld/Common/Timer.h"
+#include <atomic>
 #include <mutex>
 
 namespace lld::coff {
@@ -125,6 +126,11 @@ public:
 
   std::optional<PDBStats> pdbStats;
 
+  // Set by startPDB(), consumed by createPDB().
+  std::unique_ptr<PDBStart> pdbStart;
+  // Whether startPDB()'s thread may be running.
+  std::atomic<bool> pdbStartRunning = false;
+
   // Bump allocators kept apart from bAlloc() so that /summary can tell what
   // the bump-allocated memory is used for. Like bAlloc(), they are only freed
   // along with the context.
@@ -148,6 +154,7 @@ public:
     llvm::SmallVector<uint64_t, 0> items; // Bytes, see memoryItemNames.
   };
   std::vector<MemoryCheckpoint> memoryCheckpoints;
+  std::mutex memoryCheckpointsMutex;
 
   // Bytes of the ghash table and of its sorted entries, while they exist.
   uint64_t ghashTableBytes = 0;

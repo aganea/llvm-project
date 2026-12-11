@@ -3268,7 +3268,11 @@ void lld::coff::checkpointMemory(COFFLinkerContext &ctx, StringRef name) {
   if (std::optional<sys::ProcessStatistics> stats =
           sys::Process::getStatistics())
     cp.peak = stats->PeakMemory;
-  cp.items = measureMemoryItems(ctx);
+  // While startPDB()'s thread merges types, each thread changes data that the
+  // other would measure: record only the totals.
+  if (!ctx.pdbStartRunning)
+    cp.items = measureMemoryItems(ctx);
+  std::lock_guard<std::mutex> lock(ctx.memoryCheckpointsMutex);
   ctx.memoryCheckpoints.push_back(std::move(cp));
 }
 
@@ -3401,9 +3405,11 @@ void Writer::printSummary() {
       prev = cur;
     }
 
+    // Of the checkpoints that measured the items (see checkpointMemory()).
     const COFFLinkerContext::MemoryCheckpoint &top =
         *llvm::max_element(checkpoints, [](const auto &a, const auto &b) {
-          return a.current < b.current;
+          return std::make_pair(!a.items.empty(), a.current) <
+                 std::make_pair(!b.items.empty(), b.current);
         });
     stream << '\n'
            << center_justify("Memory after the phase that left the most", 80)

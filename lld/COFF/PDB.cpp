@@ -59,6 +59,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <thread>
 
 using namespace llvm;
 using namespace llvm::codeview;
@@ -70,6 +71,9 @@ using llvm::pdb::StringTableFixup;
 
 namespace {
 class DebugSHandler;
+
+// The age of the PDB, in the build ID and in the DBI stream.
+constexpr uint32_t pdbAge = 1;
 
 /// Writes the module symbol streams of a streamed PDB file
 /// (msf::MSFBuilder::beginStreaming()) as the objects are merged. The streams
@@ -163,7 +167,11 @@ public:
   }
 
   /// Emit the basic PDB structure: initial streams, headers, etc.
-  void initialize(llvm::codeview::DebugInfo *buildId);
+  void initialize();
+
+  /// Merge the types of the inputs, if ghashes are used (addObjectsToPDB()
+  /// merges them otherwise, as it adds each object).
+  void mergeTypes();
 
   /// Add natvis files specified on the command line.
   void addNatvisFiles();
@@ -252,6 +260,9 @@ private:
 
   /// The order of the next object whose symbols addDebugSymbols() merges.
   uint32_t nextSymbolsOrder = 0;
+
+  /// Whether mergeTypes() was called.
+  bool typesMerged = false;
 };
 
 /// Represents an unrelocated DEBUG_S_FRAMEDATA subsection.
@@ -1508,6 +1519,38 @@ static pdb::BulkPublic createPublic(COFFLinkerContext &ctx, Defined *def) {
   return pub;
 }
 
+void PDBLinker::mergeTypes() {
+  if (typesMerged)
+    return;
+  typesMerged = true;
+
+  // Reorder dependency type sources to come first.
+  tMerger.sortDependencies();
+
+  // Merge type information from input files using global type hashing.
+  if (!ctx.config.debugGHashes)
+    return;
+  if (builder.getMsfBuilder().isStreaming()) {
+    // Write each source's merged records to the TPI and IPI streams as
+    // soon as they are complete, instead of keeping them until commit.
+    builder.getTpiBuilder().setVersionHeader(pdb::PdbTpiV80);
+    builder.getIpiBuilder().setVersionHeader(pdb::PdbTpiV80);
+    tMerger.mergeTypesWithGHash([&](TpiSource *source) {
+      auto write = [&](pdb::TpiStreamBuilder &b, TpiSource::MergedInfo &m) {
+        if (Error e =
+                b.writeTypeRecordsEarly(m.recs, m.recSizes, m.recHashes))
+          Fatal(ctx) << "failed to write the PDB: " << std::move(e);
+        m = {};
+      };
+      write(builder.getTpiBuilder(), source->mergedTpi);
+      write(builder.getIpiBuilder(), source->mergedIpi);
+    });
+  } else {
+    tMerger.mergeTypesWithGHash();
+  }
+  checkpointMemory(ctx, "Type hashes freed");
+}
+
 // Add all object files to the PDB. Merge .debug$T sections into IpiData and
 // TpiData.
 void PDBLinker::addObjectsToPDB() {
@@ -1519,31 +1562,7 @@ void PDBLinker::addObjectsToPDB() {
     for (ObjFile *obj : ctx.objFileInstances)
       createModuleDBI(obj);
 
-    // Reorder dependency type sources to come first.
-    tMerger.sortDependencies();
-
-    // Merge type information from input files using global type hashing.
-    if (ctx.config.debugGHashes) {
-      if (builder.getMsfBuilder().isStreaming()) {
-        // Write each source's merged records to the TPI and IPI streams as
-        // soon as they are complete, instead of keeping them until commit.
-        builder.getTpiBuilder().setVersionHeader(pdb::PdbTpiV80);
-        builder.getIpiBuilder().setVersionHeader(pdb::PdbTpiV80);
-        tMerger.mergeTypesWithGHash([&](TpiSource *source) {
-          auto write = [&](pdb::TpiStreamBuilder &b, TpiSource::MergedInfo &m) {
-            if (Error e =
-                    b.writeTypeRecordsEarly(m.recs, m.recSizes, m.recHashes))
-              Fatal(ctx) << "failed to write the PDB: " << std::move(e);
-            m = {};
-          };
-          write(builder.getTpiBuilder(), source->mergedTpi);
-          write(builder.getIpiBuilder(), source->mergedIpi);
-        });
-      } else {
-        tMerger.mergeTypesWithGHash();
-      }
-      checkpointMemory(ctx, "Type hashes freed");
-    }
+    mergeTypes();
 
     // With ghashes, the types are all merged: the symbols of the objects can
     // be prepared, and their module streams written, in parallel. A few
@@ -2021,43 +2040,105 @@ void PDBLinker::addImportFilesToPDB() {
   }
 }
 
+PDBStart::~PDBStart() = default;
+
+namespace {
+class PDBStartImpl final : public PDBStart {
+public:
+  PDBStartImpl(COFFLinkerContext &ctx) : linker(ctx) {}
+  ~PDBStartImpl() override { join(); }
+  void join() {
+    if (thread.joinable())
+      thread.join();
+  }
+
+  PDBLinker linker;
+  std::thread thread;
+};
+} // namespace
+
+void lld::coff::startPDB(COFFLinkerContext &ctx) {
+  if (!ctx.config.debug || ctx.config.pdbPath.empty() ||
+      !ctx.config.debugGHashes ||
+      parallel::strategy.compute_thread_count() == 1)
+    return;
+  if (ctx.config.showSummary)
+    ctx.pdbStats.emplace();
+  auto start = std::make_unique<PDBStartImpl>(ctx);
+  PDBLinker &linker = start->linker;
+  bool timeTrace = getTimeTraceProfilerInstance() != nullptr;
+  ctx.pdbStartRunning = true;
+  start->thread = std::thread([&ctx, &linker, timeTrace] {
+    if (timeTrace)
+      timeTraceProfilerInitialize(ctx.config.timeTraceGranularity, "lld-link");
+    {
+      llvm::TimeTraceScope timeScope("PDB file: merge types");
+      ScopedTimer t1(ctx.totalPdbLinkTimer);
+      ScopedTimer t2(ctx.addObjectsTimer);
+      linker.initialize();
+      linker.mergeTypes();
+    }
+    if (timeTrace)
+      timeTraceProfilerFinishThread();
+  });
+  ctx.pdbStart = std::move(start);
+}
+
 // Creates a PDB file.
 void lld::coff::createPDB(COFFLinkerContext &ctx,
                           ArrayRef<uint8_t> sectionTable,
                           llvm::codeview::DebugInfo *buildId) {
   llvm::TimeTraceScope timeScope("PDB file");
+  buildId->Signature.CVSignature = OMF::Signature::PDB70;
+  // Signature is set to a hash of the PDB contents when the PDB is done.
+  memset(buildId->PDB70.Signature, 0, 16);
+  buildId->PDB70.Age = pdbAge;
+
+  std::unique_ptr<PDBStartImpl> start(
+      static_cast<PDBStartImpl *>(ctx.pdbStart.release()));
+  if (start) {
+    llvm::TimeTraceScope timeScope("Wait for type merging");
+    start->join();
+    ctx.pdbStartRunning = false;
+  }
   ScopedTimer t1(ctx.totalPdbLinkTimer);
   {
-    PDBLinker pdb(ctx);
+    std::optional<PDBLinker> local;
+    PDBLinker *pdb;
+    if (start) {
+      pdb = &start->linker;
+    } else {
+      if (ctx.config.showSummary)
+        ctx.pdbStats.emplace();
+      pdb = &local.emplace(ctx);
+      pdb->initialize();
+    }
 
-    if (ctx.config.showSummary)
-      ctx.pdbStats.emplace();
-
-    pdb.initialize(buildId);
-    pdb.addObjectsToPDB();
-    pdb.addImportFilesToPDB();
-    pdb.addSections(sectionTable);
-    pdb.addFixupSubstream();
-    pdb.addNatvisFiles();
-    pdb.addNamedStreams();
-    pdb.addPublicsToPDB();
+    pdb->addObjectsToPDB();
+    pdb->addImportFilesToPDB();
+    pdb->addSections(sectionTable);
+    pdb->addFixupSubstream();
+    pdb->addNatvisFiles();
+    pdb->addNamedStreams();
+    pdb->addPublicsToPDB();
     checkpointMemory(ctx, "PDB built");
 
     {
       llvm::TimeTraceScope timeScope("Commit PDB file to disk");
       ScopedTimer t2(ctx.diskCommitTimer);
       codeview::GUID guid;
-      pdb.commit(&guid);
+      pdb->commit(&guid);
       memcpy(&buildId->PDB70.Signature, &guid, 16);
     }
     checkpointMemory(ctx, "PDB written");
 
-    pdb.collectStats();
+    pdb->collectStats();
     t1.stop();
 
     // Manually start this profile point to measure ~PDBLinker().
     if (getTimeTraceProfilerInstance() != nullptr)
       timeTraceProfilerBegin("PDBLinker destructor", StringRef(""));
+    start.reset();
   }
   // Manually end this profile point to measure ~PDBLinker().
   if (getTimeTraceProfilerInstance() != nullptr)
@@ -2065,14 +2146,9 @@ void lld::coff::createPDB(COFFLinkerContext &ctx,
   checkpointMemory(ctx, "PDB linker freed");
 }
 
-void PDBLinker::initialize(llvm::codeview::DebugInfo *buildId) {
+void PDBLinker::initialize() {
   ExitOnError exitOnErr;
   exitOnErr(builder.initialize(ctx.config.pdbPageSize));
-
-  buildId->Signature.CVSignature = OMF::Signature::PDB70;
-  // Signature is set to a hash of the PDB contents when the PDB is done.
-  memset(buildId->PDB70.Signature, 0, 16);
-  buildId->PDB70.Age = 1;
 
   // Create streams in MSF for predefined streams, namely
   // PDB, TPI, DBI and IPI.
@@ -2090,7 +2166,7 @@ void PDBLinker::initialize(llvm::codeview::DebugInfo *buildId) {
 
   // Add an empty DBI stream.
   pdb::DbiStreamBuilder &dbiBuilder = builder.getDbiBuilder();
-  dbiBuilder.setAge(buildId->PDB70.Age);
+  dbiBuilder.setAge(pdbAge);
   dbiBuilder.setVersionHeader(pdb::PdbDbiV70);
   dbiBuilder.setMachineType(ctx.config.machine);
   // Technically we are not link.exe 14.11, but there are known cases where

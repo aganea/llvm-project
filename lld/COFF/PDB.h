@@ -24,6 +24,17 @@ namespace coff {
 class SectionChunk;
 class COFFLinkerContext;
 
+// The part of the PDB that startPDB() builds ahead of createPDB().
+class PDBStart {
+public:
+  virtual ~PDBStart();
+};
+
+// With ghashes, start merging the types of the inputs on another thread once
+// the inputs are final, while ICF and the output's layout and sections run on
+// this one. createPDB() waits for it and continues.
+void startPDB(COFFLinkerContext &ctx);
+
 void createPDB(COFFLinkerContext &ctx, llvm::ArrayRef<uint8_t> sectionTable,
                llvm::codeview::DebugInfo *buildId);
 

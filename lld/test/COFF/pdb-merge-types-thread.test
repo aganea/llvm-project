@@ -1,0 +1,25 @@
+With ghashes, the types are merged on another thread while the output is laid
+out and written (startPDB()); with /threads:1, createPDB() merges them. Both
+must give the same PDB.
+
+RUN: yaml2obj %p/Inputs/pdb-hashes-1.yaml -o %t.1.obj
+RUN: yaml2obj %p/Inputs/pdb-hashes-2.yaml -o %t.2.obj
+RUN: lld-link /debug:ghash /threads:1 %t.1.obj %t.2.obj /entry:main \
+RUN:   /nodefaultlib /out:%t.serial.exe /pdb:%t.serial.pdb
+RUN: lld-link /debug:ghash /threads:4 %t.1.obj %t.2.obj /entry:main \
+RUN:   /nodefaultlib /out:%t.thread.exe /pdb:%t.thread.pdb /summary \
+RUN:   | FileCheck --check-prefix=SUMMARY %s
+RUN: llvm-pdbutil dump -types -ids -globals -publics -section-contribs \
+RUN:   %t.serial.pdb | sed -e 's/serial/X/g' > %t.serial.txt
+RUN: llvm-pdbutil dump -types -ids -globals -publics -section-contribs \
+RUN:   %t.thread.pdb | sed -e 's/thread/X/g' > %t.thread.txt
+RUN: diff %t.serial.txt %t.thread.txt
+
+The checkpoints of /summary come from both threads.
+SUMMARY:     13 Merged TPI records
+SUMMARY:      6 Merged IPI records
+SUMMARY: Memory by phase
+SUMMARY-DAG: Type hashes ready
+SUMMARY-DAG: Output sections written
+SUMMARY-DAG: Types merged
+SUMMARY:     PDB written
