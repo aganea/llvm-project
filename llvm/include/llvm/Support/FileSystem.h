@@ -432,6 +432,16 @@ inline std::error_code resize_file_before_mapping_readwrite(int FD,
 #endif
 }
 
+/// Reserve disk space for the first \p Size bytes of \p FD without changing
+/// its size, so that the writes that extend the file don't each allocate
+/// space. Does nothing if the file is already \p Size bytes or larger. On
+/// Windows, the space beyond the end of the file is released when the file is
+/// closed.
+///
+/// @returns errc::function_not_supported if this isn't implemented on the
+///          platform, otherwise a platform-specific error_code on failure.
+LLVM_ABI std::error_code reserve_file_space(int FD, uint64_t Size);
+
 /// Compute an MD5 hash of a file's contents.
 ///
 /// @param FD Input file descriptor.

@@ -1755,6 +1755,31 @@ TEST_F(FileSystemTest, Resize) {
   ASSERT_NO_ERROR(fs::remove(TempPath));
 }
 
+TEST_F(FileSystemTest, ReserveFileSpace) {
+  int FD;
+  SmallString<64> TempPath;
+  ASSERT_NO_ERROR(fs::createTemporaryFile("prefix", "temp", FD, TempPath));
+  std::error_code EC = fs::reserve_file_space(FD, 1 << 20);
+#ifdef _WIN32
+  ASSERT_NO_ERROR(EC);
+#else
+  ASSERT_TRUE(EC == errc::function_not_supported);
+#endif
+  // The size doesn't change.
+  fs::file_status Status;
+  ASSERT_NO_ERROR(fs::status(FD, Status));
+  ASSERT_EQ(Status.getSize(), 0U);
+  // Nor does reserving less than the size.
+  ASSERT_NO_ERROR(fs::resize_file(FD, 123));
+#ifdef _WIN32
+  ASSERT_NO_ERROR(fs::reserve_file_space(FD, 100));
+#endif
+  ASSERT_NO_ERROR(fs::status(FD, Status));
+  ASSERT_EQ(Status.getSize(), 123U);
+  ::close(FD);
+  ASSERT_NO_ERROR(fs::remove(TempPath));
+}
+
 TEST_F(FileSystemTest, ResizeBeforeMapping) {
   // Create a temp file.
   int FD;

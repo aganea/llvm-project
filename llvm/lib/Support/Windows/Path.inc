@@ -873,6 +873,22 @@ std::error_code resize_file_sparse(int FD, uint64_t Size) {
   return std::error_code();
 }
 
+std::error_code reserve_file_space(int FD, uint64_t Size) {
+  HANDLE File = reinterpret_cast<HANDLE>(::_get_osfhandle(FD));
+  // An allocation size below the end of the file would truncate it.
+  LARGE_INTEGER FileSize;
+  if (!GetFileSizeEx(File, &FileSize))
+    return mapWindowsError(GetLastError());
+  if (Size <= uint64_t(FileSize.QuadPart))
+    return std::error_code();
+  FILE_ALLOCATION_INFO Info;
+  Info.AllocationSize.QuadPart = Size;
+  if (!SetFileInformationByHandle(File, FileAllocationInfo, &Info,
+                                  sizeof(Info)))
+    return mapWindowsError(GetLastError());
+  return std::error_code();
+}
+
 std::error_code access(const Twine &Path, AccessMode Mode) {
   sandbox::violationIfEnabled();
 

@@ -658,6 +658,14 @@ std::error_code resize_file_sparse(int FD, uint64_t Size) {
   return resize_file(FD, Size);
 }
 
+std::error_code reserve_file_space(int FD, uint64_t Size) {
+  // Linux's fallocate(FALLOC_FL_KEEP_SIZE) would keep the space beyond the end
+  // of the file after it is closed.
+  (void)FD;
+  (void)Size;
+  return make_error_code(errc::function_not_supported);
+}
+
 static int convertAccessMode(AccessMode Mode) {
   switch (Mode) {
   case AccessMode::Exist:
