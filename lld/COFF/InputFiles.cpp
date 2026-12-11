@@ -224,9 +224,16 @@ void ArchiveFile::parse() {
     impMangledDllMain = uniqueSaver().save("__imp_" + mangledDllMain);
   }
 
-  // Read the symbol table to construct Lazy objects.
+  // Read the symbol table to construct Lazy objects. Their symbol table
+  // lookups would each miss the cache: prefetch a few ahead.
+  constexpr size_t prefetchDistance = 16;
+  for (size_t j = 0, e = std::min(prefetchDistance, symbolNames.size());
+       j != e; ++j)
+    archiveSymtab->prefetch(symbolNames[j]);
   size_t i = 0;
   for (const Archive::Symbol &sym : file->symbols()) {
+    if (i + prefetchDistance < symbolNames.size())
+      archiveSymtab->prefetch(symbolNames[i + prefetchDistance]);
     CachedHashStringRef name = symbolNames.empty()
                                    ? CachedHashStringRef(sym.getName())
                                    : symbolNames[i++];
@@ -649,12 +656,19 @@ void ObjFile::initializeSymbols() {
   COFFLinkerContext &ctx = symtab.ctx;
 
   // The names of the external and weak external symbols, in order (see
-  // externalNames).
+  // externalNames). Their symbol table lookups would each miss the cache:
+  // prefetch a few ahead.
+  constexpr size_t prefetchDistance = 16;
+  for (size_t j = 0, e = std::min(prefetchDistance, externalNames.size());
+       j != e; ++j)
+    symtab.prefetch(externalNames[j]);
   size_t nextName = 0;
   auto getExternalName = [&](COFFSymbolRef sym) {
     if (externalNames.empty())
       return CachedHashStringRef(check(coffObj->getSymbolName(sym)));
     assert(nextName < externalNames.size());
+    if (nextName + prefetchDistance < externalNames.size())
+      symtab.prefetch(externalNames[nextName + prefetchDistance]);
     return externalNames[nextName++];
   };
 
