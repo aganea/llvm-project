@@ -150,6 +150,11 @@ public:
     return addCommon(f, llvm::CachedHashStringRef(n), size, s, c);
   }
 
+  // Hint that `name` will be inserted soon (see ObjFile::externalNames).
+  void prefetch(llvm::CachedHashStringRef name) const {
+    symMap.prefetch(name);
+  }
+
   // The same, for a name whose hash is already known (see
   // ObjFile::externalNames).
   Symbol *addUndefined(llvm::CachedHashStringRef name, InputFile *f,
