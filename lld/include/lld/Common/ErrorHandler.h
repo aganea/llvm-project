@@ -106,6 +106,9 @@ public:
   bool vsDiagnostics = false;
   bool disableOutput = false;
   std::function<void()> cleanupCallback;
+  // Called in exitLld() before shutting down LLVM or exiting, e.g. to stop
+  // background work and discard temporary files.
+  std::function<void()> exitCleanupCallback;
 
   void error(const Twine &msg);
   void error(const Twine &msg, ErrorTag tag, ArrayRef<StringRef> args);

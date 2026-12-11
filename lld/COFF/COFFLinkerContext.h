@@ -19,6 +19,7 @@
 #include "Writer.h"
 #include "lld/Common/CommonLinkerContext.h"
 #include "lld/Common/Timer.h"
+#include <atomic>
 #include <mutex>
 
 namespace lld::coff {
@@ -154,6 +155,7 @@ public:
     llvm::SmallVector<uint64_t, 0> items; // Bytes, see memoryItemNames.
   };
   std::vector<MemoryCheckpoint> memoryCheckpoints;
+  std::mutex memoryCheckpointsMutex;
 
   // Bytes of the ghash table and of its sorted entries, while they exist.
   uint64_t ghashTableBytes = 0;
@@ -161,6 +163,13 @@ public:
   Configuration config;
 
   DynamicRelocsChunk *dynamicRelocs = nullptr;
+
+  // Set by startPDB(), consumed by createPDB(). Declared last so that if the
+  // context is destroyed before createPDB() runs, the background thread is
+  // joined before the allocators and inputs it uses are destroyed.
+  std::unique_ptr<PDBStart> pdbStart;
+  // Whether startPDB()'s thread may be running.
+  std::atomic<bool> pdbStartRunning = false;
 };
 
 } // namespace lld::coff

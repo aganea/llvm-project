@@ -18,6 +18,7 @@
 #include "llvm/Support/Program.h"
 #include "llvm/Support/raw_ostream.h"
 #include <regex>
+#include <utility>
 
 using namespace llvm;
 using namespace lld;
@@ -83,6 +84,8 @@ raw_ostream &ErrorHandler::errs() {
 void lld::exitLld(int val) {
   if (hasContext()) {
     ErrorHandler &e = errorHandler();
+    if (auto fn = std::exchange(e.exitCleanupCallback, nullptr))
+      fn();
     // Delete any temporary file, while keeping the memory mapping open.
     if (e.outputBuffer)
       e.outputBuffer->discard();
