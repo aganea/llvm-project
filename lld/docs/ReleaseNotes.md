@@ -41,6 +41,18 @@ from the [LLVM releases web site](https://llvm.org/releases/).
 
 ### COFF Improvements
 
+* `lld-link` now searches libraries for symbols in the order `link.exe` does.
+  A symbol that an archive member (or an object of a `/start-lib` group)
+  leaves undefined is searched for in the member's own library first, then in
+  the libraries after it on the command line and the `/defaultlib` libraries,
+  and then from the first library; symbols left undefined by the objects are
+  searched for in the libraries in command-line order. Previously, the first
+  library on the command line that defined a symbol provided it, whoever
+  referenced it. Members are also loaded library by library, in that order.
+  This only changes which definition is used when several libraries define the
+  same symbol. The previous behavior is available, for now, with the hidden
+  option `/lldsearchorder:legacy`.
+
 * `lld-link` now emits the PDB FIXUP stream when linking with
   `/debug /debugtype:cv,fixup` or `/debug /profile`. The stream is present even
   when there are no fixup records, and can be inspected with

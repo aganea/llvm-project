@@ -114,6 +114,12 @@ private:
 public:
   // True if this is a lazy ObjFile or BitcodeFile.
   bool lazy = false;
+
+  // For a file that provides lazy symbols (an archive, a DLL, a -start-lib
+  // object), its position in the library search order: the inputs on the
+  // command line in order (the objects of a -start-lib group share one),
+  // then the /defaultlib libraries in the order they are found.
+  uint32_t searchIdx = 0;
 };
 
 // .lib or .a file.

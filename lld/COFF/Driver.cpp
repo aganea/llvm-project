@@ -45,6 +45,7 @@
 #include "llvm/Support/Parallel.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
+#include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Support/TarWriter.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/ThreadPool.h"
@@ -340,6 +341,10 @@ perTargetRuntimeDirForMachineType(MachineTypes mt) {
 
 void LinkerDriver::addFile(InputFile *file) {
   Log(ctx) << "Reading " << toString(file);
+  // Archives, DLLs and -start-lib objects provide lazy symbols: they take the
+  // position at which they were queued.
+  if (file->lazy || isa<ArchiveFile, DLLFile>(file))
+    file->searchIdx = fileSearchIdx;
   if (file->lazy) {
     if (auto *f = dyn_cast<BitcodeFile>(file))
       f->parseLazy();
@@ -584,8 +589,11 @@ void LinkerDriver::enqueuePath(StringRef path, bool lazy, InputOpt inputOpt) {
       createFutureForFile(std::string(path), ctx.config.prefetchInputs, lazy,
                           getInputReaders()));
   std::string pathStr = std::string(path);
+  // The objects of a -start-lib group share its position.
+  uint32_t searchIdx = lazy ? startLibSearchIdx : nextSearchIdx++;
   enqueueTask([=]() {
     llvm::TimeTraceScope timeScope("File: ", pathStr);
+    SaveAndRestore restoreIdx(fileSearchIdx, searchIdx);
     auto [mb, ec, symbolNames] = future->get();
     if (ec) {
       // Retry reading pathStr directly before consulting findFileIfNew: if the
@@ -689,7 +697,8 @@ void LinkerDriver::addThinArchiveBuffer(
 
 void LinkerDriver::enqueueArchiveMember(const Archive::Child &c,
                                         const Archive::Symbol &sym,
-                                        StringRef parentName) {
+                                        StringRef parentName,
+                                        uint32_t searchIdx) {
 
   auto reportBufferError = [=](Error &&e) {
     StringRef childName = CHECK(
@@ -706,7 +715,7 @@ void LinkerDriver::enqueueArchiveMember(const Archive::Child &c,
     if (!mbOrErr)
       reportBufferError(mbOrErr.takeError());
     MemoryBufferRef mb = mbOrErr.get();
-    enqueueTask([=]() {
+    enqueueMember(searchIdx, [=]() {
       llvm::TimeTraceScope timeScope("Archive: ", mb.getBufferIdentifier());
       ctx.driver.addArchiveBuffer(mb, toCOFFString(ctx, sym), parentName,
                                   offsetInArchive, false);
@@ -721,7 +730,7 @@ void LinkerDriver::enqueueArchiveMember(const Archive::Child &c,
   auto future = std::make_shared<std::future<MBErrPair>>(
       createFutureForFile(childName, ctx.config.prefetchInputs,
                           /*lazy=*/false, getInputReaders()));
-  enqueueTask([=]() {
+  enqueueMember(searchIdx, [=]() {
     auto mbOrErr = future->get();
     if (mbOrErr.ec)
       reportBufferError(errorCodeToError(mbOrErr.ec));
@@ -739,7 +748,7 @@ void LinkerDriver::enqueueLazyObject(InputFile *file) {
   if (!file->lazy)
     return;
   file->lazy = false;
-  enqueueTask([=]() {
+  enqueueMember(file->searchIdx, [=]() {
     llvm::TimeTraceScope timeScope("Lazy object: ", file->getName());
     addFile(file);
   });
@@ -1368,14 +1377,52 @@ void LinkerDriver::enqueueTask(std::function<void()> task) {
   taskQueue.push_back(std::move(task));
 }
 
+void LinkerDriver::enqueueMember(uint32_t searchIdx,
+                                 std::function<void()> task) {
+  // The legacy order loads the members in the order they were requested,
+  // along with the other tasks.
+  if (ctx.config.legacySearchOrder) {
+    enqueueTask(std::move(task));
+    return;
+  }
+  memberQueue[searchIdx].push_back(std::move(task));
+}
+
 bool LinkerDriver::run() {
   llvm::TimeTraceScope timeScope("Read input files");
   ScopedTimer t(ctx.inputFileTimer);
 
-  bool didWork = !taskQueue.empty();
-  while (!taskQueue.empty()) {
-    taskQueue.front()();
-    taskQueue.pop_front();
+  bool didWork = false;
+  // The library that the sweep over the libraries is at.
+  uint32_t sweepIdx = 0;
+  for (;;) {
+    if (!taskQueue.empty()) {
+      taskQueue.front()();
+      taskQueue.pop_front();
+      didWork = true;
+      continue;
+    }
+    // All the libraries known so far are read: settle the choices that wrap
+    // around the search order.
+    bool loaded = false;
+    ctx.forEachSymtab(
+        [&](SymbolTable &symtab) { loaded |= symtab.loadDeferredLazy(); });
+    if (loaded)
+      continue;
+    if (memberQueue.empty())
+      break;
+    // The next member of this library or of the next one, wrapping around.
+    auto it = memberQueue.lower_bound(sweepIdx);
+    if (it == memberQueue.end())
+      it = memberQueue.begin();
+    sweepIdx = it->first;
+    std::function<void()> task = std::move(it->second.front());
+    it->second.pop_front();
+    if (it->second.empty())
+      memberQueue.erase(it);
+    SaveAndRestore restorePosition(searchPosition, sweepIdx);
+    task();
+    didWork = true;
   }
   return didWork;
 }
@@ -2082,6 +2129,18 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     }
   }
 
+  // Handle /lldsearchorder:legacy, the symbol search of lld 23 and earlier:
+  // the first library that defines a symbol provides it, whoever references
+  // it, and members are loaded in the order they are needed.
+  if (auto *arg = args.getLastArg(OPT_lldsearchorder)) {
+    StringRef v = arg->getValue();
+    if (v == "legacy")
+      config->legacySearchOrder = true;
+    else if (v != "linkexe")
+      Err(ctx) << "/lldsearchorder: expected 'legacy' or 'linkexe', got '"
+               << v << "'";
+  }
+
   // Handle /lldghashtablesize, for testing.
   if (auto *arg = args.getLastArg(OPT_lldghashtablesize))
     if (!llvm::to_integer(arg->getValue(), config->ghashTableSize, 0) ||
@@ -2618,6 +2677,7 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
         if (inLib)
           Err(ctx) << "nested " << arg->getSpelling();
         inLib = true;
+        startLibSearchIdx = nextSearchIdx++;
         break;
       case OPT_wholearchive_file:
         if (std::optional<StringRef> path = findFileIfNew(arg->getValue()))

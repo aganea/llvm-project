@@ -21,15 +21,19 @@
 # fake local implementation of libfunc, together with the __imp_libfunc
 # stub.
 #
-# %t.lib.dll.a is listed before %t.helper.a on the command line. After
-# including helper1, the library member that first declared the Lazy libfunc
-# (%t.lib.dll.a) gets enqueued to be loaded. Before that gets done, helper2
+# %t.lib.dll.a is listed before %t.helper.a on the command line. helper1's
+# reference to libfunc is searched for in its own library first, as link.exe
+# does, so it is resolved by helper2, which is loaded anyway.
+# RUN: lld-link -lldmingw -out:%t.main.exe -entry:main %t.main.o %t.lib.dll.a %t.helper.a
+
+# With the search order of lld 23 and earlier, the first library that defines
+# libfunc (%t.lib.dll.a) provides it. After including helper1, the import
+# library member gets enqueued to be loaded. Before that gets done, helper2
 # gets loaded, which also turns out to provide a definition of libfunc.
 # Once the import library member from %t.lib.dll.a gets loaded, libfunc
-# and __imp_libfunc already are defined.
-
-# Just check that this fails cleanly (doesn't crash).
-# RUN: not lld-link -lldmingw -out:%t.main.exe -entry:main %t.main.o %t.lib.dll.a %t.helper.a
+# and __imp_libfunc already are defined. Just check that this fails cleanly
+# (doesn't crash).
+# RUN: not lld-link -lldmingw -out:%t.main.exe -entry:main %t.main.o %t.lib.dll.a %t.helper.a /lldsearchorder:legacy
 
 # Test with %t.helper.a on the command line; in this case we won't try to
 # include libfunc from %t.lib.dll.a and everything works fine.
