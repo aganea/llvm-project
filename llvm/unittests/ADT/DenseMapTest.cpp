@@ -825,6 +825,26 @@ TEST(DenseMapCustomTest, FindAsTest) {
   EXPECT_TRUE(map.find_as("d") == map.end());
 }
 
+TEST(DenseMapCustomTest, PrefetchTest) {
+  // prefetch() is only a hint: it must accept an empty map, present and
+  // absent keys, and the lookup types of find_as(), and change nothing.
+  DenseMap<unsigned, unsigned, TestDenseMapInfo> map;
+  map.prefetch(0u);
+  map[0] = 1;
+  map[1] = 2;
+  map.prefetch(1u);
+  map.prefetch(5u);
+  map.prefetch("c");
+  EXPECT_EQ(2u, map.size());
+  EXPECT_EQ(2u, map.find(1)->second);
+
+  SmallDenseMap<unsigned, unsigned, 2> small;
+  small.prefetch(0u);
+  small[0] = 1;
+  small.prefetch(0u);
+  EXPECT_EQ(1u, small.lookup(0));
+}
+
 TEST(DenseMapCustomTest, SmallDenseMapFromRange) {
   std::pair<int, StringRef> PlainArray[] = {{0, "0"}, {1, "1"}, {2, "2"}};
   SmallDenseMap<int, StringRef> M(llvm::from_range, PlainArray);

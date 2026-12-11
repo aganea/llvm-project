@@ -216,7 +216,7 @@
 #define LLVM_ABI_FOR_TEST LLVM_ABI
 #endif
 
-#if defined(__GNUC__)
+#if __has_builtin(__builtin_prefetch) || defined(__GNUC__)
 #define LLVM_PREFETCH(addr, rw, locality) __builtin_prefetch(addr, rw, locality)
 #else
 #define LLVM_PREFETCH(addr, rw, locality)
