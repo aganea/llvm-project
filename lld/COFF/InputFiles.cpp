@@ -488,6 +488,13 @@ SectionChunk *ObjFile::readSection(uint32_t sectionNumber,
     return nullptr;
   }
 
+  // The load-time function selection map of the [[msvc::dispatch]] functions
+  // (cl /experimental:loadTimeSelection), which link.exe turns into function
+  // overrides with /funcoverride and drops otherwise. lld-link doesn't emit
+  // function overrides.
+  if (name == ".ltfsmap")
+    return nullptr;
+
   // (A lookup in an empty set would still hash the name.)
   if (!symtab.ctx.config.discardSection.empty() &&
       symtab.ctx.config.discardSection.contains(name))
