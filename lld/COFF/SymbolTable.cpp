@@ -756,10 +756,23 @@ void SymbolTable::initializeSameAddressThunks() {
   }
 }
 
+// `f_$fo$` is the function override descriptor of a function `f`: see
+// IMAGE_DYNAMIC_RELOCATION_FUNCTION_OVERRIDE and IMAGE_FUNCTION_OVERRIDE_HEADER
+// in winnt.h (Windows SDK 10.0.26100). link.exe searches the libraries for
+// one only with its /funcoverride option, which emits the function overrides;
+// otherwise a reference to it resolves to the definition of an object, or to
+// its /alternatename, as the CRT's memcpy_$fo$ does (memcpy_$fo_default$).
+// lld-link doesn't emit function overrides.
+static bool isFunctionOverride(const Configuration &config, StringRef name) {
+  return !config.legacySearchOrder && name.ends_with("_$fo$");
+}
+
 Symbol *SymbolTable::addUndefined(CachedHashStringRef name, InputFile *f,
                                   bool overrideLazy) {
   auto [s, wasInserted] = insert(name, f);
-  if (wasInserted || (s->isLazy() && overrideLazy)) {
+  if (wasInserted ||
+      (s->isLazy() &&
+       (overrideLazy || isFunctionOverride(ctx.config, name.val())))) {
     replaceSymbol<Undefined>(s, name.val(), numUndefined++);
     return s;
   }
@@ -851,7 +864,8 @@ void SymbolTable::addLazyArchive(ArchiveFile *f, const Archive::Symbol &sym,
     return;
   }
   auto *u = dyn_cast<Undefined>(s);
-  if (!u || (u->weakAlias && !u->isECAlias(machine)) || s->pendingArchiveLoad)
+  if (!u || (u->weakAlias && !u->isECAlias(machine)) || s->pendingArchiveLoad ||
+      isFunctionOverride(ctx.config, name.val()))
     return;
   s->pendingArchiveLoad = true;
   f->addMember(sym, s);
@@ -872,7 +886,8 @@ void SymbolTable::addLazyObject(InputFile *f, StringRef n) {
     return;
   }
   auto *u = dyn_cast<Undefined>(s);
-  if (!u || (u->weakAlias && !u->isECAlias(machine)) || s->pendingArchiveLoad)
+  if (!u || (u->weakAlias && !u->isECAlias(machine)) || s->pendingArchiveLoad ||
+      isFunctionOverride(ctx.config, n))
     return;
   s->pendingArchiveLoad = true;
   ctx.driver.enqueueLazyObject(f);
