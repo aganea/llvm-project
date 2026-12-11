@@ -2399,9 +2399,11 @@ void PDBLinker::commit(codeview::GUID *guid) {
   // when trying to figure out why a PDB file is too large.
   //
   // The PDB is written even if the link failed, and replaces the old one,
-  // which deletes it. That takes long for a large PDB, so remove the old one
-  // now, in the background, while the last streams are written.
-  unlinkAsync(ctx.config.pdbPath);
+  // which deletes it. That takes long for a large PDB, so the old one was
+  // removed in the background since the inputs were read (see
+  // LinkerDriver::linkerMain()), or is removed now.
+  if (!ctx.oldPDBRemoval.wait())
+    unlinkAsync(ctx.config.pdbPath);
   if (Error e = builder.commit(ctx.config.pdbPath, guid)) {
     e = handleErrors(std::move(e), [&](const llvm::msf::MSFError &me) {
       Err(ctx) << me.message();

@@ -887,8 +887,10 @@ void Writer::run() {
   llvm::TimeTraceScope timeScope("Commit PE to disk");
   ScopedTimer t2(ctx.outputCommitTimer);
   // The output replaces the old one, which deletes it. That takes long for a
-  // large file, so remove the old one first, in the background.
-  unlinkAsync(buffer->getPath());
+  // large file, so the old one was removed in the background since the inputs
+  // were read (see LinkerDriver::linkerMain()), or is removed now.
+  if (!ctx.oldImageRemoval.wait())
+    unlinkAsync(buffer->getPath());
   if (auto e = buffer->commit())
     Fatal(ctx) << "failed to write output '" << buffer->getPath()
                << "': " << toString(std::move(e));

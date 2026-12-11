@@ -18,6 +18,7 @@
 #include "SymbolTable.h"
 #include "Writer.h"
 #include "lld/Common/CommonLinkerContext.h"
+#include "lld/Common/Filesystem.h"
 #include "lld/Common/Timer.h"
 #include <atomic>
 #include <mutex>
@@ -131,6 +132,10 @@ public:
   Timer diskCommitTimer;
 
   std::optional<PDBStats> pdbStats;
+
+  // The removal of the old image and PDB, started once their paths are known.
+  BackgroundUnlink oldImageRemoval;
+  BackgroundUnlink oldPDBRemoval;
 
   // Bump allocators kept apart from bAlloc() so that /summary can tell what
   // the bump-allocated memory is used for. Like bAlloc(), they are only freed

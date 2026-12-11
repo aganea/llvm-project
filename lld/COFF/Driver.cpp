@@ -101,10 +101,12 @@ bool link(ArrayRef<const char *> args, llvm::raw_ostream &stdoutOS,
                                  " (use /errorlimit:0 to see all errors)";
 
   ctx->driver.linkerMain(args);
-  // If the link failed, startPDB() may still be running.
+  // If the link failed, background tasks may still be running.
   ctx->e.exitCleanupCallback = nullptr;
   ctx->pdbStart.reset();
   ctx->pdbStartRunning = false;
+  ctx->oldImageRemoval.wait();
+  ctx->oldPDBRemoval.wait();
 
   return errCount(*ctx) == 0;
 }
@@ -3038,6 +3040,17 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
       parsePDBAltPath();
     }
     config->buildIDHash = BuildIDHash::PDB;
+  }
+
+  // Remove the old image and PDB now, in the background, rather than when the
+  // new ones replace them: endpoint security programs may hash a recently
+  // written executable before they let it be renamed or deleted. link.exe also
+  // removes the old image when the link fails. Not if the output is not an
+  // image, which LTO writes, or none.
+  if (config->emit == EmitKind::Obj && !config->thinLTOIndexOnly) {
+    ctx.oldImageRemoval.start(config->outputFile);
+    if (!config->pdbPath.empty() && config->debug)
+      ctx.oldPDBRemoval.start(config->pdbPath);
   }
 
   // Set default image base if /base is not given.

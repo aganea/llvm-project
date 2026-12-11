@@ -160,6 +160,21 @@ void lld::unlinkAsync(StringRef path) {
 // FileOutputBuffer doesn't touch a destination file until commit()
 // is called. We use that class without calling commit() to predict
 // if the given file is writable.
+void BackgroundUnlink::start(StringRef path) {
+  assert(!started && "the removal was already started");
+  started = true;
+  if (parallel::strategy.ThreadsRequested == 1)
+    unlinkAsync(path);
+  else
+    thread = std::thread([path = path.str()] { unlinkAsync(path); });
+}
+
+bool BackgroundUnlink::wait() {
+  if (thread.joinable())
+    thread.join();
+  return started;
+}
+
 std::error_code lld::tryCreateFile(StringRef path) {
   llvm::TimeTraceScope timeScope("Try create output file");
   if (path.empty())
