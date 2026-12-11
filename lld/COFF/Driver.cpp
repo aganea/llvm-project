@@ -3019,7 +3019,7 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // converge.
   {
     llvm::TimeTraceScope timeScope("Add unresolved symbols");
-    do {
+    for (;;) {
       ctx.forEachSymtab([&](SymbolTable &symtab) {
         // Windows specific -- if entry point is not found,
         // search for its mangled names.
@@ -3035,7 +3035,8 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
             e.symbolName = symtab.mangleMaybe(e.sym);
         }
 
-        symtab.resolveAlternateNames();
+        if (config->legacySearchOrder)
+          symtab.resolveAlternateNames();
       });
 
       ctx.forEachActiveSymtab([&](SymbolTable &symtab) {
@@ -3064,7 +3065,17 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
               symtab.addGCRoot(arg->getValue());
         }
       });
-    } while (run());
+      if (run())
+        continue;
+      if (config->legacySearchOrder)
+        break;
+      // As link.exe does, use the alternate names (/alternatename) only for
+      // the symbols that the libraries leave undefined.
+      ctx.forEachSymtab(
+          [](SymbolTable &symtab) { symtab.resolveAlternateNames(); });
+      if (!run())
+        break;
+    }
   }
 
   // Handle /includeglob
