@@ -260,6 +260,9 @@ public:
   };
 
   SectionChunk(ObjFile *file, const coff_section *header, Kind k = SectionKind);
+  // The same, for a section whose name `file` has already read.
+  SectionChunk(ObjFile *file, const coff_section *header, StringRef name,
+               Kind k = SectionKind);
   static bool classof(const Chunk *c) { return c->kind() <= SectionECKind; }
   size_t getSize() const { return header->SizeOfRawData; }
   ArrayRef<uint8_t> getContents() const;
@@ -428,8 +431,8 @@ class SectionChunkEC final : public SectionChunk {
 public:
   static bool classof(const Chunk *c) { return c->kind() == SectionECKind; }
 
-  SectionChunkEC(ObjFile *file, const coff_section *header)
-      : SectionChunk(file, header, SectionECKind) {}
+  SectionChunkEC(ObjFile *file, const coff_section *header, StringRef name)
+      : SectionChunk(file, header, name, SectionECKind) {}
   Defined *entryThunk = nullptr;
 };
 

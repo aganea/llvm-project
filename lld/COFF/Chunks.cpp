@@ -33,18 +33,23 @@ using llvm::support::ulittle32_t;
 
 namespace lld::coff {
 
+static StringRef readSectionName(ObjFile *file, const coff_section *header) {
+  if (file)
+    if (Expected<StringRef> e = file->getCOFFObj()->getSectionName(header))
+      return *e;
+  return {};
+}
+
 SectionChunk::SectionChunk(ObjFile *f, const coff_section *h, Kind k)
+    : SectionChunk(f, h, readSectionName(f, h), k) {}
+
+SectionChunk::SectionChunk(ObjFile *f, const coff_section *h,
+                           StringRef sectionName, Kind k)
     : Chunk(k), file(f), header(h), repl(this) {
   // Initialize relocs.
   if (file)
     setRelocs(file->getCOFFObj()->getRelocations(header));
 
-  // Initialize sectionName.
-  StringRef sectionName;
-  if (file) {
-    if (Expected<StringRef> e = file->getCOFFObj()->getSectionName(header))
-      sectionName = *e;
-  }
   sectionNameData = sectionName.data();
   sectionNameSize = sectionName.size();
 
