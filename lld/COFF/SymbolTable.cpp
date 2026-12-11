@@ -51,7 +51,7 @@ static void forceLazy(Symbol *s) {
   switch (s->kind()) {
   case Symbol::Kind::LazyArchiveKind: {
     auto *l = cast<LazyArchive>(s);
-    l->file->addMember(l->sym);
+    l->file->addMember(l->sym, s);
     break;
   }
   case Symbol::Kind::LazyObjectKind: {
@@ -760,7 +760,7 @@ Symbol *SymbolTable::addUndefined(CachedHashStringRef name, InputFile *f,
                                   bool overrideLazy) {
   auto [s, wasInserted] = insert(name, f);
   if (wasInserted || (s->isLazy() && overrideLazy)) {
-    replaceSymbol<Undefined>(s, name.val());
+    replaceSymbol<Undefined>(s, name.val(), numUndefined++);
     return s;
   }
   if (s->isLazy())
@@ -854,7 +854,7 @@ void SymbolTable::addLazyArchive(ArchiveFile *f, const Archive::Symbol &sym,
   if (!u || (u->weakAlias && !u->isECAlias(machine)) || s->pendingArchiveLoad)
     return;
   s->pendingArchiveLoad = true;
-  f->addMember(sym);
+  f->addMember(sym, s);
 }
 
 void SymbolTable::addLazyObject(InputFile *f, StringRef n) {

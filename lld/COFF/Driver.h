@@ -89,9 +89,10 @@ public:
   void addClangLibSearchPaths(const std::string &argv0);
   void addClangPerTargetRuntimeDirSearchPaths();
 
-  // Used by ArchiveFile to enqueue members. `searchIdx` is the archive's.
-  void enqueueArchiveMember(const Archive::Child &c, const Archive::Symbol &sym,
-                            StringRef parentName, uint32_t searchIdx);
+  // Used by ArchiveFile to enqueue a member load for the symbol `s` (see
+  // ArchiveFile::claimMember).
+  void enqueueArchiveMember(ArchiveFile *file, const Archive::Child &c,
+                            const Archive::Symbol &sym, Symbol *s);
 
   // Used by the symbol table to load an object of a -start-lib group, like an
   // archive member. Does nothing if the object is already loaded or queued.
@@ -235,6 +236,11 @@ private:
   void addThinArchiveBuffer(MemoryBufferRef mbref, StringRef symName,
                             bool lazy,
                             std::vector<llvm::CachedHashStringRef> symbolNames = {});
+  // Returns the function that loads the member `c` of `file` (for a thin
+  // archive, starts reading the member).
+  ArchiveFile::MemberLoad getMemberLoad(ArchiveFile *file,
+                                        const Archive::Child &c,
+                                        const Archive::Symbol &sym);
 
   // Files (command-line inputs, /defaultlib libraries) are read first, in the
   // order they were queued. Archive members and -start-lib objects are loaded

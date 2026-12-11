@@ -131,14 +131,28 @@ public:
   static bool classof(const InputFile *f) { return f->kind() == ArchiveKind; }
   void parse() override;
 
-  // Enqueues an archive member load for the given symbol. If we've already
-  // enqueued a load for the same archive member, this function does nothing,
-  // which ensures that we don't load the same member more than once.
-  void addMember(const Archive::Symbol &sym);
+  // Enqueues an archive member load for the given symbol, `s` in the symbol
+  // table. Does nothing if the member is already loaded.
+  void addMember(const Archive::Symbol &sym, Symbol *s);
+
+  // Called when a load that addMember enqueued comes up: whether to load the
+  // member at `offset` now, for `s` (null to load it unconditionally).
+  bool claimMember(uint64_t offset, Symbol *s);
+
+  // The loads of the members that are queued (see
+  // LinkerDriver::enqueueArchiveMember), each shared by the requests of the
+  // member.
+  using MemberLoad = std::function<void(const Archive::Symbol &)>;
+  llvm::DenseMap<uint64_t, std::shared_ptr<MemberLoad>> queuedLoads;
 
 private:
   std::unique_ptr<Archive> file;
+  // The members loaded (or queued, with the legacy search order).
   llvm::DenseSet<uint64_t> seen;
+  // While parse() runs: the members for the symbols already undefined, with
+  // the order of the symbols' first references (see Undefined::refOrder).
+  bool parsing = false;
+  std::vector<std::tuple<uint32_t, Archive::Symbol, Symbol *>> parseRequests;
 
   // The names of the archive's symbols with their hashes, in symbol table
   // order, if they were computed when the file was read; empty otherwise.

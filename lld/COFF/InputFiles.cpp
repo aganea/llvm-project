@@ -160,6 +160,7 @@ ArchiveFile::ArchiveFile(COFFLinkerContext &ctx, MemoryBufferRef m,
 void ArchiveFile::parse() {
   COFFLinkerContext &ctx = symtab.ctx;
   SymbolTable *archiveSymtab = &symtab;
+  parsing = !ctx.config.legacySearchOrder;
 
   // Try to read symbols from ECSYMBOLS section on ARM64EC.
   if (ctx.symtab.isEC()) {
@@ -241,10 +242,22 @@ void ArchiveFile::parse() {
   assert((symbolNames.empty() || i == symbolNames.size()) &&
          "the archive's symbol names don't match its symbol table");
   decltype(symbolNames)().swap(symbolNames);
+
+  // link.exe searches a library for the undefined symbols in the order of
+  // their first references, not in the order of the library's symbol table:
+  // queue the members in that order, which decides which of the members that
+  // define the same symbols get loaded.
+  parsing = false;
+  llvm::stable_sort(parseRequests, [](const auto &a, const auto &b) {
+    return std::get<0>(a) < std::get<0>(b);
+  });
+  for (auto &[order, sym, s] : parseRequests)
+    addMember(sym, s);
+  decltype(parseRequests)().swap(parseRequests);
 }
 
 // Returns a buffer pointing to a member file containing a given symbol.
-void ArchiveFile::addMember(const Archive::Symbol &sym) {
+void ArchiveFile::addMember(const Archive::Symbol &sym, Symbol *s) {
   const Archive::Child &c =
       CHECK(sym.getMember(), "could not get the member for symbol " +
                                  toCOFFString(symtab.ctx, sym));
@@ -252,10 +265,32 @@ void ArchiveFile::addMember(const Archive::Symbol &sym) {
   // Return an empty buffer if we have already returned the same buffer.
   // FIXME: Remove this once we resolve all defineds before all undefineds in
   //        ObjFile::initializeSymbols().
-  if (!seen.insert(c.getChildOffset()).second)
+  uint64_t offset = c.getChildOffset();
+  if (symtab.ctx.config.legacySearchOrder) {
+    if (seen.insert(offset).second)
+      symtab.ctx.driver.enqueueArchiveMember(this, c, sym, nullptr);
     return;
+  }
+  if (seen.contains(offset))
+    return;
+  if (parsing) {
+    // A lazy symbol is a deferred reference (see SymbolTable::loadLazy).
+    auto *u = dyn_cast<Undefined>(s);
+    parseRequests.emplace_back(u ? u->refOrder : UINT32_MAX, sym, s);
+    return;
+  }
+  symtab.ctx.driver.enqueueArchiveMember(this, c, sym, s);
+}
 
-  symtab.ctx.driver.enqueueArchiveMember(c, sym, getName(), searchIdx);
+bool ArchiveFile::claimMember(uint64_t offset, Symbol *s) {
+  // link.exe loads a member for a symbol that is still undefined when it gets
+  // to the symbol: skip the request if another member has defined it since.
+  // A member can be requested for several symbols: load it once.
+  if (s && ((!s->isLazy() && !isa<Undefined>(s)) ||
+            !seen.insert(offset).second))
+    return false;
+  queuedLoads.erase(offset);
+  return true;
 }
 
 std::vector<MemoryBufferRef>
