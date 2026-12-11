@@ -350,7 +350,8 @@ public:
 // Undefined symbols.
 class Undefined : public Symbol {
 public:
-  explicit Undefined(StringRef n) : Symbol(UndefinedKind, n) {}
+  explicit Undefined(StringRef n, uint32_t refOrder = 0)
+      : Symbol(UndefinedKind, n), refOrder(refOrder) {}
 
   static bool classof(const Symbol *s) { return s->kind() == UndefinedKind; }
 
@@ -359,6 +360,10 @@ public:
   // If it remains undefined, it'll be replaced with whatever the
   // Alias pointer points to.
   Symbol *weakAlias = nullptr;
+
+  // The order of the first reference to this symbol: link.exe searches a
+  // library for the undefined symbols in that order (see ArchiveFile::parse).
+  uint32_t refOrder;
 
   // If this symbol is external weak, try to resolve it to a defined
   // symbol by searching the chain of fallback symbols. Returns the symbol if

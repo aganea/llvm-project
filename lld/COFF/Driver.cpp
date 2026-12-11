@@ -708,10 +708,29 @@ void LinkerDriver::addThinArchiveBuffer(
                    std::move(symbolNames));
 }
 
-void LinkerDriver::enqueueArchiveMember(const Archive::Child &c,
-                                        const Archive::Symbol &sym,
-                                        StringRef parentName,
-                                        uint32_t searchIdx) {
+void LinkerDriver::enqueueArchiveMember(ArchiveFile *file,
+                                        const Archive::Child &c,
+                                        const Archive::Symbol &sym, Symbol *s) {
+  uint64_t offsetInArchive = c.getChildOffset();
+  std::weak_ptr<ArchiveFile::MemberLoad> &slot =
+      file->queuedLoads[offsetInArchive];
+  std::shared_ptr<ArchiveFile::MemberLoad> load = slot.lock();
+  if (!load) {
+    load = std::make_shared<ArchiveFile::MemberLoad>(
+        getMemberLoad(file, c, sym));
+    slot = load;
+  }
+  enqueueMember(file->searchIdx, [=, load = std::move(load)]() {
+    if (file->claimMember(offsetInArchive, s))
+      (*load)(sym);
+  });
+}
+
+ArchiveFile::MemberLoad LinkerDriver::getMemberLoad(ArchiveFile *file,
+                                                    const Archive::Child &c,
+                                                    const Archive::Symbol &sym) {
+  StringRef parentName = file->getName();
+  uint64_t offsetInArchive = c.getChildOffset();
 
   auto reportBufferError = [=](Error &&e) {
     StringRef childName = CHECK(
@@ -723,17 +742,15 @@ void LinkerDriver::enqueueArchiveMember(const Archive::Child &c,
   };
 
   if (!c.getParent()->isThin()) {
-    uint64_t offsetInArchive = c.getChildOffset();
     Expected<MemoryBufferRef> mbOrErr = c.getMemoryBufferRef();
     if (!mbOrErr)
       reportBufferError(mbOrErr.takeError());
     MemoryBufferRef mb = mbOrErr.get();
-    enqueueMember(searchIdx, [=]() {
+    return [=](const Archive::Symbol &sym) {
       llvm::TimeTraceScope timeScope("Archive: ", mb.getBufferIdentifier());
       ctx.driver.addArchiveBuffer(mb, toCOFFString(ctx, sym), parentName,
                                   offsetInArchive, false);
-    });
-    return;
+    };
   }
 
   std::string childName =
@@ -743,7 +760,7 @@ void LinkerDriver::enqueueArchiveMember(const Archive::Child &c,
   auto future = std::make_shared<std::future<MBErrPair>>(
       createFutureForFile(childName, ctx.config.prefetchInputs,
                           /*lazy=*/false, getInputReaders()));
-  enqueueMember(searchIdx, [=]() {
+  return [=](const Archive::Symbol &sym) {
     MBErrPair mbOrErr;
     {
       ScopedTimer t(ctx.openBuffersTimer);
@@ -756,7 +773,7 @@ void LinkerDriver::enqueueArchiveMember(const Archive::Child &c,
     ctx.driver.addThinArchiveBuffer(takeBuffer(std::move(mbOrErr.mb)),
                                     toCOFFString(ctx, sym), false,
                                     std::move(mbOrErr.symbolNames));
-  });
+  };
 }
 
 void LinkerDriver::enqueueLazyObject(InputFile *file) {

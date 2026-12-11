@@ -272,6 +272,9 @@ private:
   // that define them: a library found later (/defaultlib) may come first in
   // the search from that position. The value is the position.
   llvm::MapVector<Symbol *, uint32_t> deferredLazy;
+  // The number of symbols that were undefined when inserted (see
+  // Undefined::refOrder).
+  uint32_t numUndefined = 0;
 
   llvm::DenseMap<llvm::CachedHashStringRef, Symbol *> symMap;
   std::unique_ptr<BitcodeCompiler> lto;
