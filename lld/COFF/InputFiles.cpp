@@ -475,7 +475,9 @@ SectionChunk *ObjFile::readSection(uint32_t sectionNumber,
     return nullptr;
   }
 
-  if (symtab.ctx.config.discardSection.contains(name))
+  // (A lookup in an empty set would still hash the name.)
+  if (!symtab.ctx.config.discardSection.empty() &&
+      symtab.ctx.config.discardSection.contains(name))
     return nullptr;
 
   // Object files may have DWARF debug info or MS CodeView debug info
@@ -496,9 +498,9 @@ SectionChunk *ObjFile::readSection(uint32_t sectionNumber,
     return nullptr;
   SectionChunk *c;
   if (isArm64EC(getMachineType()))
-    c = make<SectionChunkEC>(this, sec);
+    c = make<SectionChunkEC>(this, sec, name);
   else
-    c = make<SectionChunk>(this, sec);
+    c = make<SectionChunk>(this, sec, name);
   if (def)
     c->checksum = def->CheckSum;
 
