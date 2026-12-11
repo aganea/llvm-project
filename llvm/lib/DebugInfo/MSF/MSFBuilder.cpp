@@ -17,6 +17,7 @@
 #include "llvm/Support/FileOutputBuffer.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/TimeProfiler.h"
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
@@ -117,6 +118,7 @@ public:
   /// Write \p Data at \p Offset. Can be called from several threads at once.
   Error write(uint64_t Offset, ArrayRef<uint8_t> Data) {
     std::lock_guard<std::mutex> Lock(Mutex);
+    reserve(Offset + Data.size());
     OS.seek(Offset);
     OS.write(reinterpret_cast<const char *>(Data.data()), Data.size());
     if (std::error_code EC = OS.error()) {
@@ -145,9 +147,26 @@ public:
   std::string Path;
 
 private:
+  /// Reserve the file's disk space up to at least \p End ahead of the writes,
+  /// so that the file system doesn't allocate space on each write that extends
+  /// the file. The steps start at 16 MiB and double up to 256 MiB, so that a
+  /// small file doesn't reserve much more than it needs.
+  void reserve(uint64_t End) {
+    if (ReserveFailed || End <= Reserved)
+      return;
+    uint64_t Step = std::clamp<uint64_t>(Reserved, 16 << 20, 256 << 20);
+    uint64_t Size = alignTo(End, Step);
+    if (sys::fs::reserve_file_space(Temp.FD, Size))
+      ReserveFailed = true; // Not supported, or no space: just write.
+    else
+      Reserved = Size;
+  }
+
   sys::fs::TempFile Temp;
   std::mutex Mutex;
-  raw_fd_ostream OS; // Guarded by Mutex.
+  raw_fd_ostream OS;          // Guarded by Mutex.
+  uint64_t Reserved = 0;      // Guarded by Mutex.
+  bool ReserveFailed = false; // Guarded by Mutex.
   bool Taken = false;
 };
 
