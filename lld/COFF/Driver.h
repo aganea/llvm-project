@@ -23,6 +23,9 @@
 #include "llvm/Support/TarWriter.h"
 #include "llvm/Support/ThreadPool.h"
 #include "llvm/WindowsDriver/MSVCPaths.h"
+#include <deque>
+#include <list>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -86,13 +89,21 @@ public:
   void addClangLibSearchPaths(const std::string &argv0);
   void addClangPerTargetRuntimeDirSearchPaths();
 
-  // Used by ArchiveFile to enqueue members.
+  // Used by ArchiveFile to enqueue members. `searchIdx` is the archive's.
   void enqueueArchiveMember(const Archive::Child &c, const Archive::Symbol &sym,
-                            StringRef parentName);
+                            StringRef parentName, uint32_t searchIdx);
 
   // Used by the symbol table to load an object of a -start-lib group, like an
   // archive member. Does nothing if the object is already loaded or queued.
   void enqueueLazyObject(InputFile *file);
+
+  // The search position of the library (or -start-lib group) whose member is
+  // being loaded, 0 otherwise. link.exe searches the libraries in command-line
+  // order (then /defaultlib ones in the order they are found) for the symbols
+  // that the objects leave undefined, and those that a member leaves undefined
+  // from the member's library onwards, wrapping around: see
+  // SymbolTable::loadLazy().
+  uint32_t searchPosition = 0;
 
   enum class InputOpt { None, DefaultLib, WholeArchive };
   void enqueuePDB(StringRef Path) { enqueuePath(Path, false); }
@@ -225,10 +236,23 @@ private:
                             bool lazy,
                             std::vector<llvm::CachedHashStringRef> symbolNames = {});
 
+  // Files (command-line inputs, /defaultlib libraries) are read first, in the
+  // order they were queued. Archive members and -start-lib objects are loaded
+  // once there are no more files to read, sweeping over the libraries in
+  // search order (see searchPosition).
   void enqueueTask(std::function<void()> task);
+  void enqueueMember(uint32_t searchIdx, std::function<void()> task);
   bool run();
 
   std::list<std::function<void()>> taskQueue;
+  std::map<uint32_t, std::deque<std::function<void()>>> memberQueue;
+
+  // The search position of the next input on the command line, of the
+  // current -start-lib group, and of the file being added (see
+  // InputFile::searchIdx).
+  uint32_t nextSearchIdx = 1;
+  uint32_t startLibSearchIdx = 0;
+  uint32_t fileSearchIdx = 0;
 
   // The threads that read the input files ahead of their parse, if any.
   llvm::ThreadPoolInterface *getInputReaders();

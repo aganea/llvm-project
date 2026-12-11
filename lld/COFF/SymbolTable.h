@@ -14,6 +14,7 @@
 #include "llvm/ADT/CachedHashString.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseMapInfo.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -170,6 +171,10 @@ public:
   Defined *addImportThunk(StringRef name, DefinedImportData *s,
                           ImportThunkChunk *chunk);
   void addLibcall(StringRef name);
+
+  // Loads the members chosen for the lazy symbols whose choice was deferred
+  // by loadLazy(). Returns true if it queued any.
+  bool loadDeferredLazy();
   void addEntryThunk(Symbol *from, Symbol *to);
   void addExitThunk(Symbol *from, Symbol *to);
   void initializeECThunks();
@@ -256,6 +261,17 @@ private:
 
   bool findUnderscoreMangle(StringRef sym);
   std::vector<Symbol *> getSymsWithPrefix(StringRef prefix);
+
+  // Loads the member that defines a lazy symbol, choosing among the
+  // libraries that define it according to the current search position.
+  void loadLazy(Symbol *s);
+  // Records that `alt`, a lazy symbol not in the table, is another definition
+  // of the lazy symbol `s` in a library later in the search order.
+  void addLazyAlternative(Symbol *s, Symbol *alt);
+  // Lazy symbols referenced from a search position after all the libraries
+  // that define them: a library found later (/defaultlib) may come first in
+  // the search from that position. The value is the position.
+  llvm::MapVector<Symbol *, uint32_t> deferredLazy;
 
   llvm::DenseMap<llvm::CachedHashStringRef, Symbol *> symMap;
   std::unique_ptr<BitcodeCompiler> lto;

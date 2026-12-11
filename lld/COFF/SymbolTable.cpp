@@ -70,6 +70,82 @@ static void forceLazy(Symbol *s) {
   }
 }
 
+// The library search order (see LinkerDriver::searchPosition). A lazy symbol
+// in the table is the definition of the earliest library in the search order,
+// and links the definitions of later libraries through nextAlt.
+static Symbol *&nextAlt(Symbol *s) {
+  if (auto *l = dyn_cast<LazyArchive>(s))
+    return l->nextAlt;
+  return cast<LazyObject>(s)->nextAlt;
+}
+
+static uint32_t searchIdx(Symbol *s) { return s->getFile()->searchIdx; }
+
+// Makes the lazy symbol `s` refer to the definition `alt`.
+static void replaceLazy(Symbol *s, Symbol *alt) {
+  if (auto *l = dyn_cast<LazyArchive>(alt))
+    replaceSymbol<LazyArchive>(s, l->file, l->sym, l->getName());
+  else
+    replaceSymbol<LazyObject>(s, cast<LazyObject>(alt)->file, alt->getName());
+}
+
+void SymbolTable::loadLazy(Symbol *s) {
+  uint32_t pos = ctx.driver.searchPosition;
+  // References from the objects (position 0) search from the first library:
+  // that is `s`, as in the legacy order.
+  if (pos == 0 || ctx.config.legacySearchOrder ||
+      isa<LazyDLLSymbol>(s)) {
+    forceLazy(s);
+    return;
+  }
+  if (s->pendingArchiveLoad || deferredLazy.count(s))
+    return;
+  // The first definition at or after the position, else wrap around to the
+  // first library, once the libraries found later are known.
+  for (Symbol *alt = s; alt; alt = nextAlt(alt)) {
+    if (searchIdx(alt) >= pos) {
+      if (alt != s)
+        replaceLazy(s, alt);
+      forceLazy(s);
+      return;
+    }
+  }
+  deferredLazy.insert({s, pos});
+}
+
+bool SymbolTable::loadDeferredLazy() {
+  if (deferredLazy.empty())
+    return false;
+  // Every definition is before the position: the first library wins.
+  for (auto [s, pos] : deferredLazy)
+    if (s->isLazy() && !s->pendingArchiveLoad)
+      forceLazy(s);
+  deferredLazy.clear();
+  return true;
+}
+
+void SymbolTable::addLazyAlternative(Symbol *s, Symbol *alt) {
+  if (ctx.config.legacySearchOrder || s->pendingArchiveLoad ||
+      isa<LazyDLLSymbol>(s))
+    return;
+  // A library reached from a deferred reference's position before wrapping
+  // around: it wins.
+  auto it = deferredLazy.find(s);
+  if (it != deferredLazy.end() && searchIdx(alt) >= it->second) {
+    deferredLazy.erase(it);
+    replaceLazy(s, alt);
+    forceLazy(s);
+    return;
+  }
+  // Libraries are read in search order: append. The same library may list a
+  // name twice.
+  Symbol *last = s;
+  while (nextAlt(last))
+    last = nextAlt(last);
+  if (last->getFile() != alt->getFile())
+    nextAlt(last) = alt;
+}
+
 // Returns the symbol in SC whose value is <= Addr that is closest to Addr.
 // This is generally the global variable or function whose definition contains
 // Addr.
@@ -688,7 +764,7 @@ Symbol *SymbolTable::addUndefined(CachedHashStringRef name, InputFile *f,
     return s;
   }
   if (s->isLazy())
-    forceLazy(s);
+    loadLazy(s);
   return s;
 }
 
@@ -769,6 +845,11 @@ void SymbolTable::addLazyArchive(ArchiveFile *f, const Archive::Symbol &sym,
     replaceSymbol<LazyArchive>(s, f, sym, name.val());
     return;
   }
+  if (isa<LazyArchive, LazyObject>(s)) {
+    if (!ctx.config.legacySearchOrder)
+      addLazyAlternative(s, make<LazyArchive>(f, sym, name.val()));
+    return;
+  }
   auto *u = dyn_cast<Undefined>(s);
   if (!u || (u->weakAlias && !u->isECAlias(machine)) || s->pendingArchiveLoad)
     return;
@@ -783,6 +864,11 @@ void SymbolTable::addLazyObject(InputFile *f, StringRef n) {
   auto [s, wasInserted] = insert(n, f);
   if (wasInserted) {
     replaceSymbol<LazyObject>(s, f, n);
+    return;
+  }
+  if (isa<LazyArchive, LazyObject>(s)) {
+    if (!ctx.config.legacySearchOrder)
+      addLazyAlternative(s, make<LazyObject>(f, n));
     return;
   }
   auto *u = dyn_cast<Undefined>(s);

@@ -318,6 +318,11 @@ public:
 
   ArchiveFile *file;
   const Archive::Symbol sym;
+
+  // The other libraries that define this name, in search order (see
+  // SymbolTable::loadLazy()): LazyArchive or LazyObject symbols that are
+  // not in the symbol table.
+  Symbol *nextAlt = nullptr;
 };
 
 class LazyObject : public Symbol {
@@ -325,6 +330,8 @@ public:
   LazyObject(InputFile *f, StringRef n) : Symbol(LazyObjectKind, n), file(f) {}
   static bool classof(const Symbol *s) { return s->kind() == LazyObjectKind; }
   InputFile *file;
+  // See LazyArchive::nextAlt.
+  Symbol *nextAlt = nullptr;
 };
 
 // MinGW only.

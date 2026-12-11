@@ -140,6 +140,8 @@ struct Configuration {
   bool debugGHashes = false;
   // For testing: the initial size of the ghash table, instead of an estimate.
   uint32_t ghashTableSize = 0;
+  // /lldsearchorder:legacy: see LinkerDriver::searchPosition.
+  bool legacySearchOrder = false;
   bool writeSymtab = false;
   bool driver = false;
   bool driverUponly = false;
