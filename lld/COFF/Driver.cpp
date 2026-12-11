@@ -598,13 +598,19 @@ void LinkerDriver::handleReproFile(StringRef path, InputOpt inputOpt) {
 }
 
 void LinkerDriver::enqueuePath(StringRef path, bool lazy, InputOpt inputOpt) {
+  // The objects of a -start-lib group share its position.
+  enqueueTask(getPathLoad(path, lazy, inputOpt,
+                          lazy ? startLibSearchIdx : nextSearchIdx++));
+}
+
+std::function<void()> LinkerDriver::getPathLoad(StringRef path, bool lazy,
+                                                InputOpt inputOpt,
+                                                uint32_t searchIdx) {
   auto future = std::make_shared<std::future<MBErrPair>>(
       createFutureForFile(std::string(path), ctx.config.prefetchInputs, lazy,
                           getInputReaders()));
   std::string pathStr = std::string(path);
-  // The objects of a -start-lib group share its position.
-  uint32_t searchIdx = lazy ? startLibSearchIdx : nextSearchIdx++;
-  enqueueTask([=]() {
+  return [=]() {
     llvm::TimeTraceScope timeScope("File: ", pathStr);
     SaveAndRestore restoreIdx(fileSearchIdx, searchIdx);
     MBErrPair mbErr;
@@ -667,7 +673,7 @@ void LinkerDriver::enqueuePath(StringRef path, bool lazy, InputOpt inputOpt) {
       ctx.driver.addBuffer(std::move(mb), inputOpt == InputOpt::WholeArchive,
                            lazy, std::move(symbolNames));
     }
-  });
+  };
 }
 
 void LinkerDriver::addArchiveBuffer(
@@ -1003,11 +1009,20 @@ StringRef LinkerDriver::findLib(StringRef filename) {
 
 // Resolves a library path. /nodefaultlib options are taken into
 // consideration. This never returns the same path (in that case,
-// it returns std::nullopt).
-std::optional<StringRef> LinkerDriver::findLibIfNew(StringRef filename) {
+// it returns std::nullopt). With nameTaken, the caller has already added the
+// name to visitedLibs.
+static std::string normalizeLibKey(StringRef filename) {
+  std::string key = filename.lower();
+  if (!StringRef(key).contains('.'))
+    key += ".lib";
+  return key;
+}
+
+std::optional<StringRef> LinkerDriver::findLibIfNew(StringRef filename,
+                                                    bool nameTaken) {
   if (ctx.config.noDefaultLibAll)
     return std::nullopt;
-  if (!visitedLibs.insert(filename.lower()).second)
+  if (!nameTaken && !visitedLibs.insert(normalizeLibKey(filename)).second)
     return std::nullopt;
 
   StringRef path = findLib(filename);
@@ -2744,6 +2759,34 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     }
   }
 
+  // link.exe searches the command line's /defaultlib libraries right after
+  // its other libraries, ahead of those of the directives, even one that a
+  // directive names first. Their search paths depend on the machine type
+  // (addWinSysRootLibSearchPaths()): read them after the other command-line
+  // inputs, once one of those set it, so that the libraries are still read in
+  // search order. Otherwise, as in the legacy order, read them after the
+  // first run().
+  std::vector<std::pair<StringRef, uint32_t>> defaultLibs;
+  if (!config->legacySearchOrder) {
+    for (auto *arg : args.filtered(OPT_defaultlib))
+      if (!config->noDefaultLibAll &&
+          visitedLibs.insert(normalizeLibKey(arg->getValue())).second)
+        defaultLibs.push_back({arg->getValue(), nextSearchIdx++});
+    enqueueTask([&]() {
+      if (config->machine == IMAGE_FILE_MACHINE_UNKNOWN || errorCount())
+        return;
+      SmallVector<std::function<void()>, 0> loads;
+      for (auto [name, searchIdx] : defaultLibs)
+        if (std::optional<StringRef> path =
+                findLibIfNew(name, /*nameTaken=*/true))
+          loads.push_back(getPathLoad(*path, /*lazy=*/false,
+                                      InputOpt::DefaultLib, searchIdx));
+      defaultLibs.clear();
+      for (auto &load : loads)
+        load();
+    });
+  }
+
   // Read all input files given via the command line.
   run();
   if (errorCount())
@@ -2775,8 +2818,13 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // addWinSysRootLibSearchPaths(), which is why they are in a separate loop.
   {
     ScopedTimer t(ctx.inputQueueTimer);
-    for (auto *arg : args.filtered(OPT_defaultlib))
-      if (std::optional<StringRef> path = findLibIfNew(arg->getValue()))
+    if (config->legacySearchOrder)
+      for (auto *arg : args.filtered(OPT_defaultlib))
+        if (std::optional<StringRef> path = findLibIfNew(arg->getValue()))
+          enqueuePath(*path, false, InputOpt::DefaultLib);
+    for (auto &lib : defaultLibs)
+      if (std::optional<StringRef> path =
+              findLibIfNew(lib.first, /*nameTaken=*/true))
         enqueuePath(*path, false, InputOpt::DefaultLib);
   }
   run();

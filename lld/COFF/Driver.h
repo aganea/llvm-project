@@ -100,7 +100,8 @@ public:
 
   // The search position of the library (or -start-lib group) whose member is
   // being loaded, 0 otherwise. link.exe searches the libraries in command-line
-  // order (then /defaultlib ones in the order they are found) for the symbols
+  // order (then the command line's /defaultlib ones, then those of the
+  // directives in the order they are found) for the symbols
   // that the objects leave undefined, and those that a member leaves undefined
   // from the member's library onwards, wrapping around: see
   // SymbolTable::loadLazy().
@@ -113,6 +114,10 @@ public:
 
   void enqueuePath(StringRef path, bool lazy,
                    InputOpt inputOpt = InputOpt::None);
+  // Starts reading `path`; the function returned adds it, at the search
+  // position `searchIdx`.
+  std::function<void()> getPathLoad(StringRef path, bool lazy,
+                                    InputOpt inputOpt, uint32_t searchIdx);
 
   // Returns a list of chunks of selected symbols.
   std::vector<Chunk *> getChunks() const;
@@ -149,7 +154,8 @@ private:
 
   // Searches a file from search paths.
   std::optional<StringRef> findFileIfNew(StringRef filename);
-  std::optional<StringRef> findLibIfNew(StringRef filename);
+  std::optional<StringRef> findLibIfNew(StringRef filename,
+                                        bool nameTaken = false);
   StringRef findFile(StringRef filename);
   StringRef findLib(StringRef filename);
   StringRef findLibMinGW(StringRef filename);
