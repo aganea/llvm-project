@@ -399,6 +399,7 @@ static ArrayRef<T> getChunk(ArrayRef<T> Items, size_t I, size_t ChunkSize) {
 
 Error GSIStreamBuilder::commitSymbolRecordStream(
     WritableBinaryStreamRef Stream) {
+  llvm::TimeTraceScope timeScope("Symbol records");
   // Write public symbol records first, followed by global symbol records.  This
   // must match the order that we assume in finalizeMsfLayout when computing
   // PSHZero and GSHZero.
@@ -478,6 +479,7 @@ computeAddrMap(ArrayRef<BulkPublic> Publics) {
 
 Error GSIStreamBuilder::commitPublicsHashStream(
     WritableBinaryStreamRef Stream) {
+  llvm::TimeTraceScope timeScope("Publics hash");
   BinaryStreamWriter Writer(Stream);
   PublicsStreamHeader Header;
 
@@ -506,6 +508,7 @@ Error GSIStreamBuilder::commitPublicsHashStream(
 
 Error GSIStreamBuilder::commitGlobalsHashStream(
     WritableBinaryStreamRef Stream) {
+  llvm::TimeTraceScope timeScope("Globals hash");
   BinaryStreamWriter Writer(Stream);
   return GSH->commit(Writer);
 }
