@@ -753,6 +753,18 @@ public:
     initWithExactBucketCount(Storage, NewNumBuckets);
   }
 
+  /// Hint that Val will be looked up soon: bring into the cache the memory
+  /// that the lookup reads first. Useful when the lookups of many keys, whose
+  /// hashes are known ahead, would each miss the cache.
+  template <typename LookupKeyT> void prefetch(const LookupKeyT &Val) const {
+    auto [BucketsPtr, U, NumBuckets] = getRep();
+    if (NumBuckets == 0)
+      return;
+    unsigned BucketNo = KeyInfoT::getHashValue(Val) & (NumBuckets - 1);
+    LLVM_PREFETCH(U + (BucketNo >> 5), 0, 3);
+    LLVM_PREFETCH(BucketsPtr + BucketNo, 0, 3);
+  }
+
   /// Return true if the specified key is in the map, false otherwise.
   [[nodiscard]] bool contains(const_arg_type_t<KeyT> Val) const {
     return doFind(Val) != nullptr;
