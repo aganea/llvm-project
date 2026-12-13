@@ -189,16 +189,15 @@ def getTestsInSuite(
         for res in lc.test_format.getTestsInDirectory(ts, path_in_suite, litConfig, lc):
             yield res
 
-    # Search subdirectories.
-    for filename in os.listdir(source_path):
+    # Search subdirectories (scandir: the entry type comes with the listing).
+    with os.scandir(source_path) as entries:
+        subdirs = [e.name for e in entries if e.is_dir()]
+    for filename in subdirs:
         # FIXME: This doesn't belong here?
         if filename in ("Output", ".svn", ".git") or filename in lc.excludes:
             continue
 
-        # Ignore non-directories.
         file_sourcepath = os.path.join(source_path, filename)
-        if not os.path.isdir(file_sourcepath):
-            continue
 
         # Check for nested test suites, first in the execpath in case there is a
         # site configuration and then in the source path.

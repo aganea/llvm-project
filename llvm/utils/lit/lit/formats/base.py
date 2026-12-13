@@ -38,11 +38,13 @@ class FileBasedTest(TestFormat):
 
     def getTestsInDirectory(self, testSuite, path_in_suite, litConfig, localConfig):
         source_path = testSuite.getSourcePath(path_in_suite)
-        for filename in os.listdir(source_path):
-            filepath = os.path.join(source_path, filename)
-            if not os.path.isdir(filepath):
-                for t in self.getTestsForPath(testSuite, path_in_suite + (filename,), litConfig, localConfig):
-                    yield t
+        # scandir reports the entry type from the directory listing itself: no
+        # stat per file (on Windows each stat opens the file, about 70 us).
+        with os.scandir(source_path) as entries:
+            names = [e.name for e in entries if not e.is_dir()]
+        for filename in names:
+            for t in self.getTestsForPath(testSuite, path_in_suite + (filename,), litConfig, localConfig):
+                yield t
 
 
 ###
