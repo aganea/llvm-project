@@ -830,7 +830,7 @@ def _executeShCmd(cmd, shenv, results, timeoutHelper):
                     stdin=stdin,
                     stdout=stdout,
                     stderr=stderr,
-                    env=cmd_shenv.env,
+                    env=_env_for(executable, cmd_shenv.env),
                     close_fds=kUseCloseFDs,
                     universal_newlines=True,
                     errors="replace",
@@ -1353,6 +1353,20 @@ def colonNormalizePath(path):
     else:
         assert path[0] == "/"
         return path[1:]
+
+
+_INSTALLER_LIKE = re.compile(r"install|setup|update|patch|upgrade", re.I)
+
+
+def _env_for(executable, env):
+    """Avoid Windows heuristics which try to detect potential installer programs
+    (which may need to run with elevated privileges) and ask if the user wants
+    to run them in that way. The heuristic matches executable names containing
+    "patch" (also in "dispatch"), "update", "setup", etc.; for those, ask for
+    them to run as the current user."""
+    if kIsWindows and _INSTALLER_LIKE.search(os.path.basename(executable)):
+        return dict(env, __COMPAT_LAYER="RunAsInvoker")
+    return env
 
 
 def getDefaultSubstitutions(test, tmpDir, tmpBase, normalize_slashes=False):
