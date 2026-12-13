@@ -571,20 +571,29 @@ bool llvm::findVCToolChainViaEnvironment(vfs::FileSystem &VFS,
       if (PathEntry.empty())
         continue;
 
-      SmallString<256> ExeTestPath;
+      // PATH can have dozens of entries and this runs for every toolchain
+      // lookup, so look for cl.exe and link.exe only in entries whose text
+      // already has the shape of a toolchain folder.
+      auto UseIfToolChain = [&](StringRef ToolChainPath, ToolsetLayout Layout) {
+        SmallString<256> ExeTestPath;
 
-      // If cl.exe doesn't exist, then this definitely isn't a VC toolchain.
-      ExeTestPath = PathEntry;
-      sys::path::append(ExeTestPath, "cl.exe");
-      if (!VFS.exists(ExeTestPath))
-        continue;
+        // If cl.exe doesn't exist, then this definitely isn't a VC toolchain.
+        ExeTestPath = PathEntry;
+        sys::path::append(ExeTestPath, "cl.exe");
+        if (!VFS.exists(ExeTestPath))
+          return false;
 
-      // cl.exe existing isn't a conclusive test for a VC toolchain; clang also
-      // has a cl.exe. So let's check for link.exe too.
-      ExeTestPath = PathEntry;
-      sys::path::append(ExeTestPath, "link.exe");
-      if (!VFS.exists(ExeTestPath))
-        continue;
+        // cl.exe existing isn't a conclusive test for a VC toolchain; clang
+        // also has a cl.exe. So let's check for link.exe too.
+        ExeTestPath = PathEntry;
+        sys::path::append(ExeTestPath, "link.exe");
+        if (!VFS.exists(ExeTestPath))
+          return false;
+
+        Path = std::string(ToolChainPath);
+        VSLayout = Layout;
+        return true;
+      };
 
       // whatever/VC/bin --> old toolchain, VC dir is toolchain dir.
       StringRef TestPath = PathEntry;
@@ -598,17 +607,15 @@ bool llvm::findVCToolChainViaEnvironment(vfs::FileSystem &VFS,
         StringRef ParentPath = sys::path::parent_path(TestPath);
         StringRef ParentFilename = sys::path::filename(ParentPath);
         if (ParentFilename.equals_insensitive("VC")) {
-          Path = std::string(ParentPath);
-          VSLayout = ToolsetLayout::OlderVS;
-          return true;
+          if (UseIfToolChain(ParentPath, ToolsetLayout::OlderVS))
+            return true;
         }
         if (ParentFilename.equals_insensitive("x86ret") ||
             ParentFilename.equals_insensitive("x86chk") ||
             ParentFilename.equals_insensitive("amd64ret") ||
             ParentFilename.equals_insensitive("amd64chk")) {
-          Path = std::string(ParentPath);
-          VSLayout = ToolsetLayout::DevDivInternal;
-          return true;
+          if (UseIfToolChain(ParentPath, ToolsetLayout::DevDivInternal))
+            return true;
         }
 
       } else {
@@ -635,9 +642,8 @@ bool llvm::findVCToolChainViaEnvironment(vfs::FileSystem &VFS,
         for (int i = 0; i < 3; ++i)
           ToolChainPath = sys::path::parent_path(ToolChainPath);
 
-        Path = std::string(ToolChainPath);
-        VSLayout = ToolsetLayout::VS2017OrNewer;
-        return true;
+        if (UseIfToolChain(ToolChainPath, ToolsetLayout::VS2017OrNewer))
+          return true;
       }
 
     NotAToolChain:
