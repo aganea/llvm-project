@@ -1,4 +1,5 @@
 import itertools
+import json
 import os
 import platform
 import re
@@ -11,6 +12,96 @@ from lit.llvm.subst import FindTool
 from lit.llvm.subst import ToolSubst
 
 lit_path_displayed = False
+
+# The directory of the Visual C++ toolchain, looked up once per process: a
+# check-all run loads a dozen configurations.
+_vc_tools_install_dir = None
+_vc_tools_install_dir_searched = False
+
+
+def newest_vs_installation_path(instances):
+    """Return the installationPath of the instance with the highest
+    installationVersion in vswhere's JSON output, or None.
+
+    The Visual Studio setup configuration makes the same choice in clang: the
+    first of the instances with the highest version wins, and an instance whose
+    version cannot be parsed is ignored.
+    """
+    if not isinstance(instances, list):
+        return None
+    newest_path = None
+    newest_version = None
+    for instance in instances:
+        try:
+            version = tuple(int(n) for n in instance["installationVersion"].split("."))
+            path = instance["installationPath"]
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue
+        if newest_version is None or version > newest_version:
+            newest_path = path
+            newest_version = version
+    return newest_path
+
+
+def path_has_vc_toolchain(path):
+    """Whether a directory of the given PATH holds both cl.exe and link.exe.
+
+    clang uses such a directory, if it has the shape of a toolchain folder, in
+    preference to what the Visual Studio setup configuration finds.
+    """
+    for directory in path.split(os.pathsep):
+        if directory and all(
+            os.path.isfile(os.path.join(directory, exe))
+            for exe in ("cl.exe", "link.exe")
+        ):
+            return True
+    return False
+
+
+def find_vc_tools_install_dir():
+    """Return the toolchain directory that clang finds through the Visual
+    Studio setup configuration, or None.
+
+    clang takes the instance with the highest version, reads the version of
+    its default toolset and uses VC\\Tools\\MSVC\\<version>. vswhere.exe, which
+    the Visual Studio installer puts at a fixed location, lists the same
+    instances as the setup configuration does when it is given -all
+    (incomplete instances), -prerelease and -products * (every product): the
+    default filters of -latest could pick another instance than clang does.
+    """
+    vswhere = os.path.join(
+        os.environ.get("ProgramFiles(x86)", ""),
+        "Microsoft Visual Studio",
+        "Installer",
+        "vswhere.exe",
+    )
+    try:
+        out = subprocess.run(
+            [vswhere, "-all", "-prerelease", "-products", "*"]
+            + ["-format", "json", "-utf8"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=60,
+            check=True,
+        ).stdout
+        install_path = newest_vs_installation_path(json.loads(out))
+        if not install_path:
+            return None
+        vc_path = os.path.join(install_path, "VC")
+        with open(
+            os.path.join(
+                vc_path, "Auxiliary", "Build", "Microsoft.VCToolsVersion.default.txt"
+            ),
+            encoding="utf-8",
+        ) as f:
+            version = f.read().rstrip()
+        if not version:
+            return None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    tools_dir = os.path.join(vc_path, "Tools", "MSVC", version)
+    return tools_dir if os.path.isdir(tools_dir) else None
 
 
 def user_is_root():
@@ -51,6 +142,8 @@ class LLVMConfig:
                 ["SystemDrive", "SystemRoot", "TEMP", "TMP", "PLATFORM"]
             )
             self.use_lit_shell = True
+
+            self._use_vc_tools_install_dir()
 
             global lit_path_displayed
             if (
@@ -241,6 +334,32 @@ class LLVMConfig:
                 continue
 
         return None
+
+    def _use_vc_tools_install_dir(self):
+        # With neither VCToolsInstallDir nor VCINSTALLDIR in the environment,
+        # every clang driver that targets MSVC and every lld-link looks for
+        # Visual Studio through its setup configuration (COM), which costs
+        # about 18 ms per process. Look it up once, as the same directory clang
+        # would find, and give it to the tests, like SDKROOT on Darwin.
+        # Variable names are case-insensitive on Windows.
+        env = self.config.environment
+        if any(k.upper() in ("VCTOOLSINSTALLDIR", "VCINSTALLDIR") for k in env):
+            return
+        # A toolchain on PATH takes precedence over the setup configuration in
+        # clang: leave the choice to it.
+        if path_has_vc_toolchain(env.get("PATH", "")):
+            return
+
+        global _vc_tools_install_dir, _vc_tools_install_dir_searched
+        if not _vc_tools_install_dir_searched:
+            _vc_tools_install_dir = find_vc_tools_install_dir()
+            _vc_tools_install_dir_searched = True
+            if _vc_tools_install_dir:
+                self.lit_config.note(
+                    "using VCToolsInstallDir: %r" % _vc_tools_install_dir
+                )
+        if _vc_tools_install_dir:
+            env["VCToolsInstallDir"] = _vc_tools_install_dir
 
     def with_environment(self, variable, value, append_path=False):
         if append_path:
