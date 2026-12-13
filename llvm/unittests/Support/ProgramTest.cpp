@@ -15,6 +15,7 @@
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Signals.h"
 #include "gtest/gtest.h"
+#include <optional>
 #include <stdlib.h>
 #include <thread>
 #if defined(__APPLE__)
@@ -710,5 +711,143 @@ TEST_F(ProgramEnvTest, TestExecuteEmptyEnvironment) {
 #endif
   ASSERT_EQ(0, RetCode);
 }
+
+#ifdef _WIN32
+// findProgramByName on Windows lists the search directories before it calls
+// SearchPathW, to skip the extensions whose file cannot exist. These cases
+// check that the answer is the one SearchPathW gives.
+class FindProgramByNameTest : public testing::Test {
+protected:
+  SmallString<128> Root, Dir1, Dir2;
+  std::optional<std::string> OldPathExt;
+
+  void SetUp() override {
+    ASSERT_NO_ERROR(fs::createUniqueDirectory("find-program", Root));
+    Dir1 = Root;
+    path::append(Dir1, "one");
+    Dir2 = Root;
+    path::append(Dir2, "two");
+    ASSERT_NO_ERROR(fs::create_directory(Dir1));
+    ASSERT_NO_ERROR(fs::create_directory(Dir2));
+    if (const char *V = getenv("PATHEXT"))
+      OldPathExt = V;
+    setPathExt(".COM;.EXE;.BAT;.CMD");
+  }
+
+  void TearDown() override {
+    if (OldPathExt)
+      setPathExt(*OldPathExt);
+    else
+      _putenv_s("PATHEXT", "");
+    ASSERT_NO_ERROR(fs::remove_directories(Root));
+  }
+
+  static void setPathExt(const std::string &V) {
+    ASSERT_EQ(0, _putenv_s("PATHEXT", V.c_str()));
+  }
+
+  void touch(StringRef Dir, StringRef Name) {
+    SmallString<128> P(Dir);
+    path::append(P, Name);
+    std::error_code EC;
+    raw_fd_ostream OS(P, EC);
+    ASSERT_NO_ERROR(EC);
+  }
+
+  static std::string in(StringRef Dir, StringRef Name) {
+    SmallString<128> P(Dir);
+    path::append(P, Name);
+    path::make_preferred(P);
+    return std::string(P);
+  }
+
+  void expectFound(StringRef Name, ArrayRef<StringRef> Paths,
+                   const std::string &Expected) {
+    ErrorOr<std::string> R = findProgramByName(Name, Paths);
+    ASSERT_TRUE(bool(R)) << Name.str() << ": " << R.getError().message();
+    EXPECT_TRUE(StringRef(*R).equals_insensitive(Expected))
+        << *R << " != " << Expected;
+  }
+};
+
+TEST_F(FindProgramByNameTest, ExtensionBeforeDirectory) {
+  // SearchPathW is called per extension, so an earlier extension in a later
+  // directory wins over a later extension in an earlier directory.
+  touch(Dir1, "tool.cmd");
+  touch(Dir2, "tool.exe");
+  expectFound("tool", {Dir1, Dir2}, in(Dir2, "tool.exe"));
+  // No extension comes first of all.
+  touch(Dir2, "tool");
+  expectFound("tool", {Dir1, Dir2}, in(Dir2, "tool"));
+  // Within one extension, the directory order decides.
+  touch(Dir1, "tool.exe");
+  expectFound("tool", {Dir2, Dir1}, in(Dir2, "tool"));
+  expectFound("tool.exe", {Dir1, Dir2}, in(Dir1, "tool.exe"));
+}
+
+TEST_F(FindProgramByNameTest, LaterExtension) {
+  touch(Dir2, "script.bat");
+  expectFound("script", {Dir1, Dir2}, in(Dir2, "script.bat"));
+  touch(Dir1, "script.cmd");
+  expectFound("script", {Dir1, Dir2}, in(Dir2, "script.bat"));
+}
+
+TEST_F(FindProgramByNameTest, NameWithDot) {
+  touch(Dir1, "my.tool.exe");
+  touch(Dir2, "my.tool");
+  expectFound("my.tool", {Dir1, Dir2}, in(Dir2, "my.tool"));
+  expectFound("my.tool.exe", {Dir1, Dir2}, in(Dir1, "my.tool.exe"));
+  touch(Dir1, "x.y.cmd");
+  expectFound("x.y", {Dir1, Dir2}, in(Dir1, "x.y.cmd"));
+}
+
+TEST_F(FindProgramByNameTest, CaseAndDuplicateExtensions) {
+  touch(Dir2, "Upper.CMD");
+  setPathExt(".EXE;.cmd;.EXE;.exe;.CMD;.cmd");
+  expectFound("upper", {Dir1, Dir2}, in(Dir2, "upper.cmd"));
+  touch(Dir1, "upper.exe");
+  expectFound("UPPER", {Dir1, Dir2}, in(Dir1, "UPPER.exe"));
+}
+
+TEST_F(FindProgramByNameTest, Miss) {
+  touch(Dir1, "present.exe");
+  touch(Dir2, "presentation.exe");
+  for (StringRef Name : {"absent", "presen", "present.ex", "present.exe.cmd"}) {
+    ErrorOr<std::string> R = findProgramByName(Name, {Dir1, Dir2});
+    ASSERT_FALSE(bool(R)) << Name.str() << " found as " << *R;
+    EXPECT_EQ(R.getError(), std::errc::no_such_file_or_directory)
+        << Name.str() << ": " << R.getError().message();
+  }
+  // A directory that does not exist is skipped.
+  SmallString<128> Missing(Root);
+  path::append(Missing, "missing");
+  expectFound("present", {Missing, Dir1}, in(Dir1, "present.exe"));
+  // A search path entry may itself list several directories.
+  std::string Both = (Dir1 + ";" + Dir2).str();
+  expectFound("presentation", {Both}, in(Dir2, "presentation.exe"));
+}
+
+TEST_F(FindProgramByNameTest, DefaultSearchPath) {
+  // With no explicit directories, SearchPathW searches PATH, read from the
+  // process environment.
+  std::wstring OldPath(32767, L'\0');
+  DWORD Len = GetEnvironmentVariableW(L"PATH", OldPath.data(), OldPath.size());
+  ASSERT_NE(0u, Len);
+  OldPath.resize(Len);
+  touch(Dir2, "onpath-unique-tool.bat");
+  std::wstring P;
+  ASSERT_TRUE(ConvertUTF8toWide((Dir1 + ";" + Dir2 + ";").str(), P));
+  P += OldPath;
+  ASSERT_TRUE(SetEnvironmentVariableW(L"PATH", P.c_str()));
+  ErrorOr<std::string> Found = findProgramByName("onpath-unique-tool");
+  ErrorOr<std::string> Missed = findProgramByName("onpath-absent-tool");
+  ASSERT_TRUE(SetEnvironmentVariableW(L"PATH", OldPath.c_str()));
+  ASSERT_TRUE(bool(Found)) << Found.getError().message();
+  EXPECT_TRUE(
+      StringRef(*Found).equals_insensitive(in(Dir2, "onpath-unique-tool.bat")));
+  ASSERT_FALSE(bool(Missed));
+  EXPECT_EQ(Missed.getError(), std::errc::no_such_file_or_directory);
+}
+#endif
 
 } // end anonymous namespace

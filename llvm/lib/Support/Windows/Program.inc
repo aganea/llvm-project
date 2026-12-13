@@ -19,11 +19,13 @@
 #include "llvm/Support/Windows/WindowsSupport.h"
 #include "llvm/Support/WindowsError.h"
 #include "llvm/Support/raw_ostream.h"
+#include <algorithm>
 #include <cstdio>
 #include <fcntl.h>
 #include <io.h>
 #include <malloc.h>
 #include <psapi.h>
+#include <string_view>
 
 //===----------------------------------------------------------------------===//
 //=== WARNING: Implementation here must contain only Win32 specific code
@@ -33,6 +35,153 @@
 namespace llvm {
 
 ProcessInfo::ProcessInfo() : Pid(0), Process(0), ReturnCode(0) {}
+
+namespace {
+/// Whether \p S can be compared with directory entries as it is: ASCII without
+/// control characters, wildcards, separators, a drive or stream colon, and not
+/// ending with a dot or a space (Win32 path normalization strips those).
+bool isPlainFileName(StringRef S) {
+  if (S.empty() || S.back() == '.' || S.back() == ' ')
+    return false;
+  for (unsigned char C : S)
+    if (C < 0x20 || C >= 0x80 || StringRef("*?<>\"|:/\\").contains(C))
+      return false;
+  return true;
+}
+
+/// Whether \p Name is a reserved DOS device name, which names a device in any
+/// directory, whatever its extension.
+bool isDosDeviceName(StringRef Name) {
+  StringRef Base = Name.take_until([](char C) { return C == '.'; }).rtrim(' ');
+  for (StringRef Device : {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"})
+    if (Base.equals_insensitive(Device))
+      return true;
+  return Base.size() == 4 &&
+         (Base.starts_with_insensitive("COM") ||
+          Base.starts_with_insensitive("LPT")) &&
+         isDigit(Base[3]);
+}
+
+/// Appends the directories of a search path, split the way SearchPathW splits
+/// it. An empty entry also adds the current directory. Returns false for an
+/// entry whose meaning is not certain (quoted, or ending with a colon).
+bool appendSearchDirs(std::wstring_view List,
+                      SmallVectorImpl<std::wstring> &Dirs) {
+  while (true) {
+    size_t End = List.find(L';');
+    std::wstring_view Dir = List.substr(0, End);
+    if (Dir.find(L'"') != std::wstring_view::npos ||
+        (!Dir.empty() && (Dir.back() == L':' || Dir.back() == L' ')))
+      return false;
+    Dirs.emplace_back(Dir.empty() ? std::wstring_view(L".") : Dir);
+    if (End == std::wstring_view::npos)
+      return true;
+    List.remove_prefix(End + 1);
+  }
+}
+
+/// Finds which of \p Candidates (Name followed by each extension) can exist in
+/// a directory that SearchPathW may search, given its search path \p Path (null
+/// for the default search order). Each directory is listed once, for "Name*";
+/// the directories only have to be a superset of SearchPathW's, so their order
+/// does not matter. Sets Seen[I] when Candidates[I] may exist. Returns false
+/// when this cannot be decided, and then every candidate has to be tried.
+bool findPossibleNames(const wchar_t *Path, StringRef Name,
+                       ArrayRef<std::string> Candidates, BitVector &Seen) {
+  SmallVector<std::wstring, 64> Dirs;
+  if (Path) {
+    if (!appendSearchDirs(Path, Dirs))
+      return false;
+  } else {
+    // SearchPathW's default order: the application's directory, the system
+    // directory, the 16-bit system directory, the Windows directory, the
+    // current directory, then PATH.
+    wchar_t Buf[MAX_PATH + 1];
+    DWORD Len = ::GetModuleFileNameW(nullptr, Buf, MAX_PATH + 1);
+    if (Len == 0 || Len > MAX_PATH)
+      return false;
+    std::wstring_view App(Buf, Len);
+    size_t Slash = App.find_last_of(L"\\/");
+    if (Slash == std::wstring_view::npos)
+      return false;
+    Dirs.emplace_back(App.substr(0, Slash));
+    Len = ::GetSystemDirectoryW(Buf, MAX_PATH + 1);
+    if (Len == 0 || Len > MAX_PATH)
+      return false;
+    Dirs.emplace_back(Buf, Len);
+    Len = ::GetWindowsDirectoryW(Buf, MAX_PATH + 1);
+    if (Len == 0 || Len > MAX_PATH)
+      return false;
+    Dirs.emplace_back(Buf, Len);
+    Dirs.emplace_back(std::wstring(Buf, Len) + L"\\System");
+    Dirs.emplace_back(L".");
+    // SearchPathW reads PATH from the process environment, not from the CRT's.
+    Len = ::GetEnvironmentVariableW(L"PATH", nullptr, 0);
+    if (Len != 0) {
+      std::wstring Env(Len, L'\0');
+      Len = ::GetEnvironmentVariableW(L"PATH", Env.data(), Len);
+      if (Len == 0 || Len >= Env.size())
+        return false;
+      Env.resize(Len);
+      if (!appendSearchDirs(Env, Dirs))
+        return false;
+    } else if (::GetLastError() != ERROR_ENVVAR_NOT_FOUND) {
+      return false;
+    }
+  }
+
+  // Name is plain ASCII (see isPlainFileName), so widening is a copy.
+  std::wstring Suffix(L"\\");
+  Suffix.append(Name.begin(), Name.end());
+  Suffix.push_back(L'*');
+
+  auto Match = [&](const wchar_t *Entry) {
+    size_t Len = wcslen(Entry);
+    // The file system folds case with its own table, which may differ from
+    // ours outside ASCII: an entry that is not ASCII matches any candidate of
+    // its length.
+    bool Ascii =
+        std::all_of(Entry, Entry + Len, [](wchar_t C) { return C < 0x80; });
+    for (size_t I = 0, E = Candidates.size(); I != E; ++I) {
+      const std::string &C = Candidates[I];
+      if (C.size() != Len)
+        continue;
+      if (!Ascii ||
+          std::equal(C.begin(), C.end(), Entry, [](char A, wchar_t B) {
+            return toLower(A) == toLower(static_cast<char>(B));
+          }))
+        Seen.set(I);
+    }
+  };
+
+  for (const std::wstring &Dir : Dirs) {
+    std::wstring Pattern = Dir;
+    if (!Pattern.empty() && (Pattern.back() == L'\\' || Pattern.back() == L'/'))
+      Pattern.pop_back();
+    Pattern += Suffix;
+    WIN32_FIND_DATAW Data;
+    HANDLE H = ::FindFirstFileExW(Pattern.c_str(), FindExInfoStandard, &Data,
+                                  FindExSearchNameMatch, nullptr,
+                                  FIND_FIRST_EX_LARGE_FETCH);
+    if (H == INVALID_HANDLE_VALUE) {
+      DWORD Err = ::GetLastError();
+      if (Err == ERROR_FILE_NOT_FOUND || Err == ERROR_PATH_NOT_FOUND)
+        continue;
+      return false;
+    }
+    do {
+      Match(Data.cFileName);
+      if (Data.cAlternateFileName[0])
+        Match(Data.cAlternateFileName);
+    } while (::FindNextFileW(H, &Data));
+    DWORD Err = ::GetLastError();
+    ::FindClose(H);
+    if (Err != ERROR_NO_MORE_FILES)
+      return false;
+  }
+  return true;
+}
+} // namespace
 
 ErrorOr<std::string> sys::findProgramByName(StringRef Name,
                                             ArrayRef<StringRef> Paths) {
@@ -67,8 +216,37 @@ ErrorOr<std::string> sys::findProgramByName(StringRef Name,
   if (const char *PathExtEnv = std::getenv("PATHEXT"))
     SplitString(PathExtEnv, PathExts, ";");
 
+  // An extension listed twice gives the same answer twice. (Only exact
+  // duplicates: in a case-sensitive directory, ".exe" and ".EXE" differ.)
+  SmallVector<StringRef, 12> Exts;
+  for (StringRef Ext : PathExts)
+    if (!is_contained(Exts, Ext))
+      Exts.push_back(Ext);
+
+  // Each SearchPathW call probes every directory of the search path, and a
+  // miss costs one failed probe per directory and extension. So first list
+  // each directory once and skip the extensions whose file cannot exist.
+  // SearchPathW still decides, in its own order, among the others.
+  SmallVector<std::string, 12> Candidates;
+  bool Prefilter = isPlainFileName(Name) && !isDosDeviceName(Name);
+  for (StringRef Ext : Exts) {
+    Candidates.push_back((Name + Ext).str());
+    Prefilter = Prefilter && isPlainFileName(Candidates.back());
+  }
+  BitVector Possible(Exts.size(), true);
+  if (Prefilter) {
+    BitVector Seen(Exts.size());
+    if (findPossibleNames(Path, Name, Candidates, Seen))
+      Possible = Seen;
+  }
+
+  // The error of each extension, to report the one SearchPathW would have
+  // left for the last extension of the original list.
+  SmallVector<DWORD, 12> Errors(Exts.size(), ERROR_FILE_NOT_FOUND);
   SmallVector<char, MAX_PATH> U8Result;
-  for (StringRef Ext : PathExts) {
+  for (size_t I = 0, E = Exts.size(); I != E; ++I) {
+    if (!Possible[I])
+      continue;
     SmallVector<wchar_t, MAX_PATH> U16Result;
     DWORD Len = MAX_PATH;
     do {
@@ -77,16 +255,17 @@ ErrorOr<std::string> sys::findProgramByName(StringRef Name,
       // with a point in name like aaa.bbb. SearchPathW will not add extension
       // from its argument to such files because it thinks they already had one.
       SmallVector<wchar_t, MAX_PATH> U16NameExt;
-      if (std::error_code EC =
-              windows::UTF8ToUTF16(Twine(Name + Ext).str(), U16NameExt))
+      if (std::error_code EC = windows::UTF8ToUTF16(Candidates[I], U16NameExt))
         return EC;
 
       Len = ::SearchPathW(Path, c_str(U16NameExt), nullptr, U16Result.size(),
                           U16Result.data(), nullptr);
     } while (Len > U16Result.size());
 
-    if (Len == 0)
+    if (Len == 0) {
+      Errors[I] = ::GetLastError();
       continue;
+    }
 
     U16Result.truncate(Len);
 
@@ -97,11 +276,12 @@ ErrorOr<std::string> sys::findProgramByName(StringRef Name,
     if (sys::fs::can_execute(U8Result))
       break; // Found it.
 
+    Errors[I] = ::GetLastError();
     U8Result.clear();
   }
 
   if (U8Result.empty())
-    return mapWindowsError(::GetLastError());
+    return mapWindowsError(Errors[find(Exts, PathExts.back()) - Exts.begin()]);
 
   llvm::sys::path::make_preferred(U8Result);
   return std::string(U8Result.begin(), U8Result.end());
