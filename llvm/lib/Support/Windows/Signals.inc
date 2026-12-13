@@ -139,6 +139,29 @@ static bool load64BitDebugHelp(void) {
   return isDebugHelpInitialized();
 }
 
+/// Loads Dbghelp.dll the first time a stack trace or a dump needs it. Loading
+/// it when the handlers are registered would cost every process several
+/// milliseconds (with the DLLs it depends on), although few ever crash.
+///
+/// The first use can be on any thread, inside the exception filter, and
+/// several threads can crash at once. Only the thread that moves the state out
+/// of NotLoaded writes the function pointers; its store of the final state
+/// publishes them to every thread that reads that state. A thread that
+/// finds the load in progress does not wait and goes on without Dbghelp.dll:
+/// it may be the loading thread itself, re-entered by a fault in the loader,
+/// and waiting inside a crash handler could hang the process.
+static bool loadDebugHelpOnce() {
+  enum { NotLoaded, Loading, Loaded, Failed };
+  // Constant initialised, so no guard runs here at crash time.
+  static std::atomic<int> State(NotLoaded);
+  int Expected = NotLoaded;
+  if (State.compare_exchange_strong(Expected, Loading)) {
+    Expected = load64BitDebugHelp() ? Loaded : Failed;
+    State.store(Expected);
+  }
+  return Expected == Loaded;
+}
+
 using namespace llvm;
 
 // Forward declare.
@@ -238,7 +261,7 @@ static bool findModulesAndOffsets(void **StackTrace, int Depth,
                                   const char **Modules, intptr_t *Offsets,
                                   const char *MainExecutableName,
                                   StringSaver &StrPool) {
-  if (!fEnumerateLoadedModules)
+  if (!loadDebugHelpOnce() || !fEnumerateLoadedModules)
     return false;
   FindModuleData Data;
   Data.StackTrace = StackTrace;
@@ -258,10 +281,8 @@ static bool printMarkupContext(llvm::raw_ostream &OS,
 static void PrintStackTraceForThread(llvm::raw_ostream &OS, HANDLE hProcess,
                                      HANDLE hThread, STACKFRAME64 &StackFrame,
                                      CONTEXT *Context) {
-  // It's possible that DbgHelp.dll hasn't been loaded yet (e.g. if this
-  // function is called before the main program called `llvm::InitLLVM`).
-  // In this case just return, not stacktrace will be printed.
-  if (!isDebugHelpInitialized())
+  // Without Dbghelp.dll there is no way to walk the stack: print nothing.
+  if (!loadDebugHelpOnce())
     return;
 
   // Initialize the symbol handler.
@@ -384,14 +405,7 @@ static void InitializeThreading() {
 }
 
 static void RegisterHandler() {
-  // If we cannot load up the APIs (which would be unexpected as they should
-  // exist on every version of Windows we support), we will bail out since
-  // there would be nothing to report.
-  if (!load64BitDebugHelp()) {
-    assert(false && "These APIs should always be available");
-    return;
-  }
-
+  // Dbghelp.dll is not loaded here but on first use, see loadDebugHelpOnce().
   if (RegisteredUnhandledExceptionFilter) {
     EnterCriticalSection(&CriticalSection);
     return;
@@ -699,6 +713,10 @@ static bool GetDumpType(HKEY Key, MINIDUMP_TYPE &ResultType) {
 /// otherwise.
 static std::error_code WINAPI
 WriteWindowsDumpFile(PMINIDUMP_EXCEPTION_INFORMATION ExceptionInfo) {
+  // Check before creating the file, so that no empty dump is left behind.
+  if (!loadDebugHelpOnce())
+    return std::make_error_code(std::errc::not_supported);
+
   struct ScopedCriticalSection {
     ScopedCriticalSection() { EnterCriticalSection(&CriticalSection); }
     ~ScopedCriticalSection() { LeaveCriticalSection(&CriticalSection); }
