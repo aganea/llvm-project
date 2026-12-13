@@ -19,6 +19,7 @@
 #include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/TargetParser/Host.h"
 #include "llvm/TargetParser/Triple.h"
+#include <mutex>
 #include <optional>
 #include <string>
 
@@ -646,16 +647,14 @@ bool llvm::findVCToolChainViaEnvironment(vfs::FileSystem &VFS,
   return false;
 }
 
-bool llvm::findVCToolChainViaSetupConfig(
-    vfs::FileSystem &VFS, std::optional<StringRef> VCToolsVersion,
-    std::string &Path, ToolsetLayout &VSLayout) {
-#ifndef _WIN32
-  return false;
-#else
+#ifdef _WIN32
+/// Asks the Visual Studio setup configuration for the VC directory of the
+/// newest instance, if there is one.
+static std::optional<std::string> queryNewestVCRootPath() {
   // FIXME: This really should be done once in the top-level program's main
   // function, as it may have already been initialized with a different
   // threading model otherwise.
-  sys::InitializeCOMRAII COM(sys::COMThreadingMode::SingleThreaded);
+  llvm::sys::InitializeCOMRAII COM(llvm::sys::COMThreadingMode::SingleThreaded);
   HRESULT HR;
 
   // _com_ptr_t will throw a _com_error if a COM calls fail.
@@ -675,17 +674,17 @@ bool llvm::findVCToolChainViaSetupConfig(
   ISetupConfigurationPtr Query;
   HR = Query.CreateInstance(__uuidof(SetupConfiguration));
   if (FAILED(HR))
-    return false;
+    return std::nullopt;
 
   IEnumSetupInstancesPtr EnumInstances;
   HR = ISetupConfiguration2Ptr(Query)->EnumAllInstances(&EnumInstances);
   if (FAILED(HR))
-    return false;
+    return std::nullopt;
 
   ISetupInstancePtr Instance;
   HR = EnumInstances->Next(1, &Instance, nullptr);
   if (HR != S_OK)
-    return false;
+    return std::nullopt;
 
   ISetupInstancePtr NewestInstance;
   std::optional<uint64_t> NewestVersionNum;
@@ -705,15 +704,43 @@ bool llvm::findVCToolChainViaSetupConfig(
   } while ((HR = EnumInstances->Next(1, &Instance, nullptr)) == S_OK);
 
   if (!NewestInstance)
-    return false;
+    return std::nullopt;
 
   bstr_t VCPathWide;
   HR = NewestInstance->ResolvePath(L"VC", VCPathWide.GetAddress());
   if (FAILED(HR))
-    return false;
+    return std::nullopt;
 
   std::string VCRootPath;
-  convertWideToUTF8(std::wstring(VCPathWide), VCRootPath);
+  llvm::convertWideToUTF8(std::wstring(VCPathWide), VCRootPath);
+  return VCRootPath;
+}
+#endif
+
+bool llvm::findVCToolChainViaSetupConfig(
+    vfs::FileSystem &VFS, std::optional<StringRef> VCToolsVersion,
+    std::string &Path, ToolsetLayout &VSLayout) {
+#ifndef _WIN32
+  return false;
+#else
+  // The query initializes COM, loads the setup configuration and reads the
+  // state of every installed instance, which costs milliseconds. Its answer
+  // depends only on what is installed on the machine, not on VFS, so it is made
+  // once per process: tools that build many compiler invocations in one process
+  // (unit tests, clangd, clang-tidy) otherwise repeat it for each.
+  // A failed query is not kept, so that it is retried as before.
+  static std::mutex Mutex;
+  static std::optional<std::string> Cached;
+  std::optional<std::string> Newest;
+  {
+    std::lock_guard<std::mutex> Lock(Mutex);
+    if (!Cached)
+      Cached = queryNewestVCRootPath();
+    Newest = Cached;
+  }
+  if (!Newest)
+    return false;
+  const std::string &VCRootPath = *Newest;
 
   std::string ToolsVersion;
   if (VCToolsVersion.has_value()) {
@@ -729,7 +756,6 @@ bool llvm::findVCToolChainViaSetupConfig(
 
     ToolsVersion = ToolsVersionFile->get()->getBuffer().rtrim();
   }
-
 
   SmallString<256> ToolchainPath(VCRootPath);
   sys::path::append(ToolchainPath, "Tools", "MSVC", ToolsVersion);

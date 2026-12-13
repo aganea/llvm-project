@@ -14,6 +14,7 @@
 #include "clang/Driver/Driver.h"
 #include "clang/Driver/SanitizerArgs.h"
 #include "clang/Options/Options.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/Option/Arg.h"
 #include "llvm/Option/ArgList.h"
 #include "llvm/Support/ConvertUTF.h"
@@ -24,6 +25,7 @@
 #include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/TargetParser/Host.h"
 #include <cstdio>
+#include <mutex>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -731,7 +733,23 @@ bool MSVCToolChain::getUniversalCRTLibraryPath(const ArgList &Args,
   return true;
 }
 
+static VersionTuple getMSVCVersionFromExeUncached(const std::string &BinDir);
+
+/// The version of BinDir's cl.exe. Reading the version resource maps the
+/// file and costs milliseconds; tools that build many compiler invocations in
+/// one process (unit tests, clangd, clang-tidy) ask for the same cl.exe each
+/// time, so the answer is kept per process.
 static VersionTuple getMSVCVersionFromExe(const std::string &BinDir) {
+  static std::mutex Mutex;
+  static llvm::StringMap<VersionTuple> Cache;
+  std::lock_guard<std::mutex> Lock(Mutex);
+  auto [It, Inserted] = Cache.try_emplace(BinDir);
+  if (Inserted)
+    It->second = getMSVCVersionFromExeUncached(BinDir);
+  return It->second;
+}
+
+static VersionTuple getMSVCVersionFromExeUncached(const std::string &BinDir) {
   VersionTuple Version;
 #ifdef _WIN32
   SmallString<128> ClExe(BinDir);
