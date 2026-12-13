@@ -1369,6 +1369,21 @@ def _env_for(executable, env):
     return env
 
 
+@functools.lru_cache(maxsize=None)
+def _realpath_dir(path):
+    return os.path.realpath(path)
+
+
+def _realpath_cheap(path, is_dir):
+    # realpath opens every component on Windows (about 0.5 ms per call). Resolve
+    # each directory once per worker and append the final component: the result
+    # differs from os.path.realpath only if the file itself is a link.
+    if is_dir:
+        return _realpath_dir(path)
+    d, b = os.path.split(path)
+    return os.path.join(_realpath_dir(d), b)
+
+
 def getDefaultSubstitutions(test, tmpDir, tmpBase, normalize_slashes=False):
     sourcepath = test.getSourcePath()
     sourcedir = os.path.dirname(sourcepath)
@@ -1443,7 +1458,7 @@ def getDefaultSubstitutions(test, tmpDir, tmpBase, normalize_slashes=False):
         # Windows paths with substitute drives are not expanded by default
         # as they are used to avoid MAX_PATH issues, but sometimes we do
         # need the fully expanded path.
-        real_path = os.path.realpath(path)
+        real_path = _realpath_cheap(path, letter in ("S", "p"))
         substitutions.append(("%{" + letter + ":real}", real_path))
         substitutions.append(("%{/" + letter + ":real}",
             real_path.replace("\\", "/")))
