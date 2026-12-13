@@ -73,6 +73,19 @@ else()
   set_target_properties(clang PROPERTIES VERSION ${CLANG_EXECUTABLE_VERSION})
 endif()
 
+if(MSVC)
+  # oleaut32.dll is only used when Visual Studio is looked up through COM, and
+  # version.dll only when the version of cl.exe is read. Loading them at start
+  # would cost every clang process several DLLs, so delay load them.
+  set(delayload_target clang)
+  get_property(LLVM_DRIVER_TOOLS GLOBAL PROPERTY LLVM_DRIVER_TOOLS)
+  if(LLVM_TOOL_LLVM_DRIVER_BUILD AND clang IN_LIST LLVM_DRIVER_TOOLS)
+    set(delayload_target llvm-driver)
+  endif()
+  target_link_options(${delayload_target} PRIVATE
+    "LINKER:/DELAYLOAD:oleaut32.dll" "LINKER:/DELAYLOAD:version.dll")
+endif()
+
 # Support plugins.
 if(CLANG_PLUGIN_SUPPORT)
   export_executable_symbols_for_plugins(clang)
