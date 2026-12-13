@@ -391,6 +391,10 @@ class LLVMConfig:
                 except ValueError:
                     pass
                 paths = [p] + paths
+            # A directory that is listed twice is searched twice by every tool
+            # that looks in PATH. Keep the first occurrence of each, so that
+            # the search order does not change.
+            paths = list(dict.fromkeys(paths))
             value = os.pathsep.join(paths)
         self.config.environment[variable] = value
 
