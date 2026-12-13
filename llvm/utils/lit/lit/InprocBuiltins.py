@@ -230,6 +230,13 @@ def executeBuiltinRm(cmd, cmd_shenv):
         os.chmod(path, stat.S_IMODE(os.stat(path).st_mode) | stat.S_IWRITE)
         os.remove(path)
 
+    def on_rm_error_windows(func, path, exc_info):
+        # SHFileOperationW, which removed directories here before, also
+        # removed read-only files and directories, with or without -f. Clear
+        # the read-only attribute and try again.
+        os.chmod(path, stat.S_IMODE(os.stat(path).st_mode) | stat.S_IWRITE)
+        func(path)
+
     stderr = StringIO()
     exitCode = 0
     for path in args:
@@ -245,65 +252,13 @@ def executeBuiltinRm(cmd, cmd_shenv):
                 if not recursive:
                     stderr.write("Error: %s is a directory\n" % path)
                     exitCode = 1
+                # shutil.rmtree on the extended-length path handles long paths on
+                # Windows; SHFileOperationW cost tens of milliseconds per call.
                 if platform.system() == "Windows":
-                    # NOTE: use ctypes to access `SHFileOperationsW` on Windows to
-                    # use the NT style path to get access to long file paths which
-                    # cannot be removed otherwise.
-                    from ctypes import (
-                        POINTER,
-                        Structure,
-                        WinError,
-                        addressof,
-                        byref,
-                        c_void_p,
-                        create_unicode_buffer,
-                        windll,
-                    )
-                    from ctypes.wintypes import BOOL, HWND, LPCWSTR, UINT, WORD
-
-                    class SHFILEOPSTRUCTW(Structure):
-                        _fields_ = [
-                            ("hWnd", HWND),
-                            ("wFunc", UINT),
-                            ("pFrom", LPCWSTR),
-                            ("pTo", LPCWSTR),
-                            ("fFlags", WORD),
-                            ("fAnyOperationsAborted", BOOL),
-                            ("hNameMappings", c_void_p),
-                            ("lpszProgressTitle", LPCWSTR),
-                        ]
-
-                    FO_MOVE, FO_COPY, FO_DELETE, FO_RENAME = range(1, 5)
-
-                    FOF_SILENT = 4
-                    FOF_NOCONFIRMATION = 16
-                    FOF_NOCONFIRMMKDIR = 512
-                    FOF_NOERRORUI = 1024
-
-                    FOF_NO_UI = (
-                        FOF_SILENT
-                        | FOF_NOCONFIRMATION
-                        | FOF_NOERRORUI
-                        | FOF_NOCONFIRMMKDIR
-                    )
-
-                    SHFileOperationW = windll.shell32.SHFileOperationW
-                    SHFileOperationW.argtypes = [POINTER(SHFILEOPSTRUCTW)]
-
-                    path = os.path.abspath(path)
-
-                    pFrom = create_unicode_buffer(path, len(path) + 2)
-                    pFrom[len(path)] = pFrom[len(path) + 1] = "\0"
-                    operation = SHFILEOPSTRUCTW(
-                        wFunc=UINT(FO_DELETE),
-                        pFrom=LPCWSTR(addressof(pFrom)),
-                        fFlags=FOF_NO_UI,
-                    )
-                    result = SHFileOperationW(byref(operation))
-                    if result:
-                        raise WinError(result)
+                    onerror = on_rm_error_windows
                 else:
-                    shutil.rmtree(path, onerror=on_rm_error if force else None)
+                    onerror = on_rm_error if force else None
+                shutil.rmtree(lit.util.get_windows_extended_path(path), onerror=onerror)
             else:
                 path = lit.util.get_windows_extended_path(path)
                 if force and not os.access(path, os.W_OK):
