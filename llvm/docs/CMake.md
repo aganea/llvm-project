@@ -872,8 +872,10 @@ sub-projects. Nearly all of these variable names begin with `LLVM_`.
 
 :   Similar to LLVM_INTEGRATED_CRT_ALLOC, embeds the in-tree rpmalloc into the
     host toolchain as a C runtime allocator. The version currently used is
-    rpmalloc 1.4.5. This option also implies linking with the static CRT,
-    there's no need to provide CMAKE_MSVC_RUNTIME_LIBRARY.
+    revision 776b93c of rpmalloc's develop branch, ahead of the 2.1.0 release.
+    Building it with cl needs Visual Studio 2022 17.5 or later; clang-cl works
+    too. This option also implies linking with the static CRT, there's no need
+    to provide CMAKE_MSVC_RUNTIME_LIBRARY.
 
 **LLVM_LINK_LLVM_DYLIB**:BOOL
 

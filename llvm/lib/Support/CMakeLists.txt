@@ -135,6 +135,15 @@ if(LLVM_INTEGRATED_CRT_ALLOC)
     add_compile_definitions(ENABLE_OVERRIDE ENABLE_PRELOAD)
     add_compile_definitions(LLVM_INTEGRATED_CRT_ALLOC="rpmalloc")
     set(ALLOCATOR_FILES "${LLVM_INTEGRATED_CRT_ALLOC}/rpmalloc/rpmalloc.c")
+    # rpmalloc uses C11 atomics, which cl supports since Visual Studio 2022
+    # 17.5, behind a flag.
+    if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
+      if(CMAKE_C_COMPILER_VERSION VERSION_LESS 19.35)
+        message(FATAL_ERROR "rpmalloc needs C11 atomics, which cl supports since Visual Studio 2022 17.5 (cl 19.35); this is cl ${CMAKE_C_COMPILER_VERSION}. Build with a newer cl or with clang-cl.")
+      endif()
+      set_source_files_properties(${ALLOCATOR_FILES} PROPERTIES
+        COMPILE_OPTIONS "/std:c17;/experimental:c11atomics")
+    endif()
     list(APPEND delayload_flags "${WL}-INCLUDE:malloc")
   elseif(LLVM_INTEGRATED_CRT_ALLOC MATCHES "snmalloc$")
     add_compile_definitions(LLVM_INTEGRATED_CRT_ALLOC="snmalloc")
