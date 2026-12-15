@@ -1567,11 +1567,16 @@ void PDBLinker::addObjectsToPDB() {
     // With ghashes, the types are all merged: the symbols of the objects can
     // be prepared, and their module streams written, in parallel. A few
     // threads keep up with committing the objects in order. More would hold
-    // more memory, which the allocator caches per thread.
-    unsigned threads = parallel::strategy.compute_thread_count();
+    // more memory, which the allocator caches per thread: a small link doesn't
+    // win that back, so take a thread per 32 objects or 32 MiB of objects,
+    // whichever gives more, and merge serially below two.
+    uint64_t work = std::max<uint64_t>(ctx.objFileInstances.size() / 32,
+                                       ctx.consumedInputsSize / (32 << 20));
+    unsigned threads = std::min<uint64_t>(
+        {16, parallel::strategy.compute_thread_count(), work});
     std::optional<DefaultThreadPool> pool;
     if (ctx.config.debugGHashes && threads > 1)
-      pool.emplace(hardware_concurrency(std::min(16u, threads)));
+      pool.emplace(hardware_concurrency(threads));
 
     // Merge dependencies and then regular objects.
     if (builder.getMsfBuilder().isStreaming())
