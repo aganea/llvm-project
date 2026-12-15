@@ -1289,6 +1289,12 @@ void TypeMerger::mergeTypesWithGHash(
         std::max<size_t>(2 * estimateDistinctGHashes(ctx.tpiSourceList), 1);
   tableSize = std::min(tableSize, maxTableSize);
 
+  // Allocate the index maps here, on one thread; the insertion fills them. They
+  // live until the symbols are merged, and allocated by the workers among their
+  // short-lived buffers they would fragment the heap.
+  for (TpiSource *source : ctx.tpiSourceList)
+    source->indexMapStorage.reserve(source->ghashes.size());
+
   while (true) {
     // Insertions slow down as the table fills up, so give up on a table that
     // may be too small once it is 85% full.
